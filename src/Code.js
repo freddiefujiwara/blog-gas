@@ -1090,6 +1090,19 @@ export const TITLES_LANG_FILE_NAMES = { en: 'titles-en.json', zh: 'titles-zh.jso
 // single call carries a whole article.
 export const TRANSLATE_CHUNK_CHARS = 4000;
 
+// Per-article budget for the per-fragment retries in
+// translateMarkdown_: when a batched call's line count does not
+// survive the round trip, its fragments are retried one by one —
+// but a list-heavy article can turn that into thousands of calls
+// for a single pass, and a pass that then fails or times out is
+// retried from zero by the next run, burning the day's quota.
+// Once the budget is spent, the remaining fragments of a
+// mismatched batch keep their Japanese text (the same trade-off
+// the translation splice makes for headings), so the translation
+// still lands and is stamped fresh instead of being re-attempted
+// on every run.
+export const TRANSLATE_RETRY_BUDGET = 50;
+
 // The `lang` request parameter: only the exact values 'en' and
 // 'zh' select a translation; everything else is Japanese.
 export const articleLangOf_ = (value) => (value === 'en' || value === 'zh' ? value : null);
@@ -1351,7 +1364,9 @@ export const splitMarkdownSegments_ = (markdown) => {
  * LanguageApp calls of at most TRANSLATE_CHUNK_CHARS (fragments
  * travel newline-joined and are split back; a batch whose line
  * count does not survive the round trip is retried fragment by
- * fragment). Throws on any translation failure — callers keep
+ * fragment, up to TRANSLATE_RETRY_BUDGET retries per article —
+ * fragments past the budget keep their Japanese text). Throws on
+ * any translation failure — callers keep
  * the previous snapshot in that case. An optional deadline
  * (epoch ms) aborts the translation between batches the same
  * way, so a batch caller stays inside its time budget.
@@ -1366,6 +1381,7 @@ export const translateMarkdown_ = (markdown, target, deadline) => {
   const results = new Array(units.length);
   let batch = [];
   let batchLen = 0;
+  let retriesLeft = TRANSLATE_RETRY_BUDGET;
   const flush = () => {
     if (!batch.length) return;
     if (deadline && Date.now() > deadline) throw new Error('Translation deadline exceeded');
@@ -1374,7 +1390,14 @@ export const translateMarkdown_ = (markdown, target, deadline) => {
     if (lines.length === batch.length) {
       batch.forEach((k, j) => { results[k] = lines[j]; });
     } else {
-      batch.forEach((k) => { results[k] = translateCall_(units[k].text, target); });
+      batch.forEach((k) => {
+        if (retriesLeft > 0) {
+          retriesLeft -= 1;
+          results[k] = translateCall_(units[k].text, target);
+        } else {
+          results[k] = units[k].text;
+        }
+      });
     }
     batch = [];
     batchLen = 0;

@@ -4076,6 +4076,39 @@ describe('Music markers', () => {
         expect(out).toBe('[en]一行目です\n\n[en]二行目です\n');
       });
 
+      it('caps the per-fragment retries and keeps the Japanese text past the budget', () => {
+        mockLanguageApp.translate.mockImplementation((text, source, target) => {
+          if (text.includes('\n')) return 'merged into one line';
+          return `[${target}]${text}`;
+        });
+        const count = Code.TRANSLATE_RETRY_BUDGET + 5;
+        const lines = Array.from({ length: count }, (_, i) => `その${i + 1}行目です`);
+        const out = Code.translateMarkdown_(`${lines.join('\n\n')}\n`, 'en');
+        // One batched call plus exactly TRANSLATE_RETRY_BUDGET
+        // per-fragment retries — not one call per fragment.
+        expect(mockLanguageApp.translate.mock.calls.length).toBe(1 + Code.TRANSLATE_RETRY_BUDGET);
+        const outLines = out.split('\n\n');
+        expect(outLines[0]).toBe(`[en]${lines[0]}`);
+        expect(outLines[Code.TRANSLATE_RETRY_BUDGET - 1]).toBe(`[en]${lines[Code.TRANSLATE_RETRY_BUDGET - 1]}`);
+        expect(outLines[Code.TRANSLATE_RETRY_BUDGET]).toBe(lines[Code.TRANSLATE_RETRY_BUDGET]);
+        expect(outLines[count - 1]).toBe(`${lines[count - 1]}\n`);
+      });
+
+      it('shares the retry budget across the batches of one article', () => {
+        mockLanguageApp.translate.mockImplementation((text, source, target) => {
+          if (text.includes('\n')) return 'merged into one line';
+          return `[${target}]${text}`;
+        });
+        // 60 fragments of ~100 chars: the batching splits them
+        // into two batched calls, both of which mismatch.
+        const lines = Array.from({ length: 60 }, (_, i) => `文${i + 1}、` + 'あ'.repeat(95));
+        const out = Code.translateMarkdown_(`${lines.join('\n\n')}\n`, 'en');
+        expect(mockLanguageApp.translate.mock.calls.length).toBe(2 + Code.TRANSLATE_RETRY_BUDGET);
+        // The tail of the second batch kept its Japanese text.
+        expect(out).toContain(lines[59]);
+        expect(out).not.toContain(`[en]${lines[59]}`);
+      });
+
       it('propagates translation failures instead of returning partial output', () => {
         mockLanguageApp.translate.mockImplementation(() => { throw new Error('quota exceeded'); });
         expect(() => Code.translateMarkdown_('本文です\n', 'en')).toThrow('quota exceeded');
