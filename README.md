@@ -203,3 +203,23 @@ so when the code changes, publish a new release with the new
    - Select **Minutes timer** and **Every 10 minutes** as the type of time-based trigger.
 
 Note: You may need to add the "Google Drive API" to your Google Apps Script project for the folder listing to work.
+
+## Staging-only single-article sharing
+
+Set `ARTICLE_SHARE_ENABLED=1` only in the staging Apps Script project's
+Script Properties, alongside the existing Google sign-in allowlist.
+Never set it in production. Removing the flag disables the entire feature.
+
+The editor does not share or export an original Google Doc. The POST API
+reads a separate snapshot with a random, article-specific bearer token.
+Publication is unchanged. Each article has at most one active link, valid
+for seven days. Reissue and revoke invalidate the previous link. The
+owner's session is required to view status, issue or revoke. The article
+reader's credential cannot be used as a site session or legacy share token.
+
+Snapshots are JSON files in the deploying user's My Drive and must have
+private link access. The editor's inline PNG, JPEG, GIF and WebP images
+are copied into this snapshot (up to 8 MiB in total), not exported as public
+files. Expired files are collected during subsequent sharing operations.
+This feature does not change the permissions on any images exported by the
+ordinary article converter.

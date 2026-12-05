@@ -2250,6 +2250,134 @@ export const revokeSessionResponse_ = (params) => {
  * [Web API]
  * Return cache if exists, otherwise generate on the fly
  */
+// Article shares are deliberately separate from site sessions and SHARE_TOKEN.
+// The index never contains a bearer token. Snapshot files are created in the
+// deployer's My Drive, not the published image folder.
+const ARTICLE_SHARES_PROPERTY = 'ARTICLE_SHARES_V1';
+const ARTICLE_SHARE_TTL = 7 * 24 * 60 * 60 * 1000;
+const ARTICLE_SHARE_MAX = 20;
+const ARTICLE_SHARE_MAX_BYTES = 8 * 1024 * 1024;
+const articleShareDenied_ = () => ({ error: 'unavailable' });
+const validSharedDocId_ = (id) => typeof id === 'string' && /^[\w-]{10,100}$/.test(id);
+const validArticleShareToken_ = (token) => typeof token === 'string' && /^a1\.[a-f0-9]{64}$/.test(token);
+const articleShareHash_ = (token) => Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, token)
+  .map((b) => (b & 255).toString(16).padStart(2, '0')).join('');
+
+const readArticleShares_ = () => JSON.parse(scriptProperty_(ARTICLE_SHARES_PROPERTY) || '[]');
+const trashArticleShare_ = ({ fileId }) => {
+  try { DriveApp.getFileById(fileId).setTrashed(true); }
+  catch (_) { console.warn('Could not trash private article share snapshot'); }
+};
+
+export const makeArticleShareSnapshot_ = (doc, title) => {
+  const images = [];
+  let byteCount = 0;
+  const shareImage = (image) => {
+    const blob = image.getBlob();
+    const type = blob.getContentType();
+    if (!/^image\/(png|jpeg|gif|webp)$/.test(type)) throw new Error('unsupported image');
+    const bytes = blob.getBytes();
+    byteCount += bytes.length;
+    if (byteCount > ARTICLE_SHARE_MAX_BYTES) throw new Error('snapshot too large');
+    images.push({ type, data: Utilities.base64Encode(bytes) });
+    const alt = escapeMdInline_((image.getAltDescription() || '').replace(/[\r\n]/g, ' '));
+    return `![${alt}](https://article-share.invalid/image/${images.length - 1})`;
+  };
+  const markdown = docBodyToMarkdown_(doc, { shareImage });
+  return { title, markdown, images };
+};
+
+export const articleShareResponse_ = (params) => {
+  // An explicit opt-in is required on the staging script only. A
+  // misconfigured or ungated script must never serve a private snapshot.
+  if (scriptProperty_('ARTICLE_SHARE_ENABLED') !== '1' || !authRequired_()) {
+    return articleShareDenied_();
+  }
+  if (params.action === 'read_article_share') {
+    if (Object.keys(params).length !== 2 || !validArticleShareToken_(params.token)) {
+      return articleShareDenied_();
+    }
+    const digest = articleShareHash_(params.token);
+    const entry = readArticleShares_().find((item) => item.digest === digest && item.exp > Date.now());
+    if (!entry || !getDocInfoInFolder_(getConfig_().folderId, entry.docId).exists) return articleShareDenied_();
+    const file = DriveApp.getFileById(entry.fileId);
+    if (file.isTrashed() || file.getSharingAccess() !== DriveApp.Access.PRIVATE) return articleShareDenied_();
+    return JSON.parse(file.getBlob().getDataAsString());
+  }
+  const email = validateSession_(params.session_token);
+  if (!email || !allowedEmails_().includes(email) || !validSharedDocId_(params.id)) {
+    return articleShareDenied_();
+  }
+  const docId = params.id;
+  if (params.action === 'article_share_status') {
+    const entry = readArticleShares_().find((item) => item.docId === docId && item.exp > Date.now());
+    return { expires_at: entry?.exp || null };
+  }
+  if (!['issue_article_share', 'revoke_article_share'].includes(params.action)) return articleShareDenied_();
+
+  let payload;
+  let digest;
+  if (params.action === 'issue_article_share') {
+    if (!validArticleShareToken_(params.token)) return articleShareDenied_();
+    const info = getDocInfoInFolder_(getConfig_().folderId, docId);
+    if (!info.exists) return articleShareDenied_();
+    // The owner browser generates 32 random bytes with Web Crypto.
+    digest = articleShareHash_(params.token);
+    try {
+      payload = Utilities.newBlob(JSON.stringify(makeArticleShareSnapshot_(DocumentApp.openById(docId), info.title)),
+        'application/json', 'blog-article-share.json');
+      if (payload.getBytes().length > ARTICLE_SHARE_MAX_BYTES * 2) return { error: 'snapshot_image' };
+    } catch (_) {
+      return { error: 'snapshot_image' };
+    }
+  }
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(5000);
+  try {
+    const now = Date.now();
+    const shares = readArticleShares_();
+    const kept = shares.filter((item) => item.docId !== docId && item.exp > now);
+    let expiresAt = null;
+    if (payload) {
+      if (shares.some((item) => item.digest === digest) || kept.length >= ARTICLE_SHARE_MAX) {
+        return { error: 'share_limit' };
+      }
+      const file = DriveApp.createFile(payload);
+      let stored = false;
+      try {
+        if (file.getSharingAccess() !== DriveApp.Access.PRIVATE) return articleShareDenied_();
+        expiresAt = now + ARTICLE_SHARE_TTL;
+        kept.push({ docId, digest, exp: expiresAt, fileId: file.getId() });
+        PropertiesService.getScriptProperties().setProperty(ARTICLE_SHARES_PROPERTY, JSON.stringify(kept));
+        stored = true;
+      } finally {
+        if (!stored) {
+          trashArticleShare_({ fileId: file.getId() });
+        }
+      }
+    } else {
+      PropertiesService.getScriptProperties().setProperty(ARTICLE_SHARES_PROPERTY, JSON.stringify(kept));
+    }
+    shares.filter((item) => item.docId === docId || item.exp <= now).forEach(trashArticleShare_);
+    return { expires_at: expiresAt };
+  } finally {
+    lock.releaseLock();
+  }
+};
+
+export const doPost = (e) => {
+  try {
+    // text/plain JSON avoids putting either credential in a URL.
+    const raw = e?.postData?.contents || '';
+    if (!raw || raw.length > 2048) return json_(articleShareDenied_());
+    const params = JSON.parse(raw);
+    return json_(articleShareResponse_(params));
+  } catch (_) {
+    return json_(articleShareDenied_());
+  }
+};
+
 export const doGet = (e) => {
   const params = (e && e.parameter) || {};
   // Sign-in actions run before the read gate: exchanging a Google
@@ -3049,14 +3177,14 @@ export const linkCardMarkdown_ = (url, og) => {
 /** -----------------------------
  *  Markdown conversion (best-effort)
  *  ----------------------------- */
-export const docBodyToMarkdown_ = (doc) => {
+export const docBodyToMarkdown_ = (doc, { shareImage } = {}) => {
   const body = doc.getBody();
   const children = Array.from({ length: body.getNumChildren() }, (_, i) => body.getChild(i));
   ogDataByUrl_ = {};
   grayoutCardUrls_ = {};
   try {
     const urls = [];
-    children.forEach((el, idx) => {
+    if (!shareImage) children.forEach((el, idx) => {
       if (el.getType() === DocumentApp.ElementType.PARAGRAPH) {
         const url = standaloneLinkUrl_(el.asParagraph());
         if (url && !urls.includes(url)) urls.push(url);
@@ -3072,7 +3200,7 @@ export const docBodyToMarkdown_ = (doc) => {
     if (urls.length) log_(`OG targets: ${urls.length} (${urls.join(', ')})`);
     const roomUrls = urls.filter((u) => roomPostId_(u));
     const otherUrls = urls.filter((u) => !roomPostId_(u));
-    ogDataByUrl_ = { ...resolveOgData_(otherUrls), ...resolveRoomOgData_(roomUrls) };
+    if (!shareImage) ogDataByUrl_ = { ...resolveOgData_(otherUrls), ...resolveRoomOgData_(roomUrls) };
   } catch (e) {
     log_(`OG pre-resolve failed: ${e.message}`);
     ogDataByUrl_ = {};
@@ -3125,11 +3253,11 @@ export const docBodyToMarkdown_ = (doc) => {
     if (isTagMarkerElement_(el)) { out.push(''); return; }
     if (isGrayoutMarkerElement_(el)) { out.push(''); return; }
     const music = musicMarkerFromElement_(el);
-    if (music) { out.push(`${musicTrackMarkdown_(music)}\n`); return; }
+    if (music) { if (!shareImage) out.push(`${musicTrackMarkdown_(music)}\n`); return; }
     // The card case is keyed by URL in the pre-scan above; an image
     // paragraph right after the marker is flagged positionally here.
     const grayoutImage = idx > 0 && isGrayoutMarkerElement_(children[idx - 1]);
-    out.push(elementToMarkdown_(el, { grayoutImage }));
+    out.push(elementToMarkdown_(el, { grayoutImage, shareImage }));
   });
   if (codeLines) closeCodeBlock();
   ogDataByUrl_ = {};
@@ -3140,8 +3268,8 @@ export const docBodyToMarkdown_ = (doc) => {
 export const elementToMarkdown_ = (el, options = {}) => {
   const t = el.getType();
   const converters = {
-    [DocumentApp.ElementType.PARAGRAPH]: (e) => paragraphToMarkdown_(e.asParagraph(), options.grayoutImage === true),
-    [DocumentApp.ElementType.LIST_ITEM]: (e) => listItemToMarkdown_(e.asListItem()),
+    [DocumentApp.ElementType.PARAGRAPH]: (e) => paragraphToMarkdown_(e.asParagraph(), options.grayoutImage === true, options.shareImage),
+    [DocumentApp.ElementType.LIST_ITEM]: (e) => listItemToMarkdown_(e.asListItem(), options.shareImage),
     [DocumentApp.ElementType.TABLE]: (e) => tableToMarkdown_(e.asTable()),
     [DocumentApp.ElementType.HORIZONTAL_RULE]: () => '\n---\n',
   };
@@ -3156,8 +3284,8 @@ export const elementToMarkdown_ = (el, options = {}) => {
   return '';
 };
 
-export const paragraphToMarkdown_ = (p, grayoutImage = false) => {
-  const text = paragraphTextWithInlineStyles_(p, grayoutImage).trim();
+export const paragraphToMarkdown_ = (p, grayoutImage = false, shareImage) => {
+  const text = paragraphTextWithInlineStyles_(p, grayoutImage, shareImage).trim();
   if (!text) return '';
   const prefix = headingToPrefix_(p.getHeading());
   if (prefix) return `${prefix} ${text}\n`;
@@ -3169,8 +3297,8 @@ export const paragraphToMarkdown_ = (p, grayoutImage = false) => {
   return `${text}\n`;
 };
 
-export const listItemToMarkdown_ = (li) => {
-  const text = paragraphTextWithInlineStyles_(li).trim();
+export const listItemToMarkdown_ = (li, shareImage) => {
+  const text = paragraphTextWithInlineStyles_(li, false, shareImage).trim();
   if (!text) return '';
   const indent = '  '.repeat(li.getNestingLevel());
   const bullet = isOrderedGlyph_(li.getGlyphType()) ? '1.' : '-';
@@ -3217,7 +3345,7 @@ export const isOrderedGlyph_ = (glyphType) => /NUMBER|LATIN|ROMAN|ALPHA/i.test(S
 /**
  * Convert bold/italic/links in paragraph to Markdown (Fast/Robust version)
  */
-export const paragraphTextWithInlineStyles_ = (p, grayoutImage = false) => {
+export const paragraphTextWithInlineStyles_ = (p, grayoutImage = false, shareImage) => {
   const { BOLD, ITALIC, LINK_URL } = DocumentApp.Attribute;
   const out = [];
 
@@ -3249,7 +3377,7 @@ export const paragraphTextWithInlineStyles_ = (p, grayoutImage = false) => {
     const child = p.getChild(i);
     if (child.getType() === DocumentApp.ElementType.INLINE_IMAGE) {
       closeInline();
-      out.push(inlineImageToMarkdown_(child.asInlineImage(), grayoutImage));
+      out.push(shareImage ? shareImage(child.asInlineImage()) : inlineImageToMarkdown_(child.asInlineImage(), grayoutImage));
       continue;
     }
     if (child.getType() !== DocumentApp.ElementType.TEXT) continue;
