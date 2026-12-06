@@ -1090,17 +1090,9 @@ export const TITLES_LANG_FILE_NAMES = { en: 'titles-en.json', zh: 'titles-zh.jso
 // single call carries a whole article.
 export const TRANSLATE_CHUNK_CHARS = 4000;
 
-// Per-article budget for the per-fragment retries in
-// translateMarkdown_: when a batched call's line count does not
-// survive the round trip, its fragments are retried one by one —
-// but a list-heavy article can turn that into thousands of calls
-// for a single pass, and a pass that then fails or times out is
-// retried from zero by the next run, burning the day's quota.
-// Once the budget is spent, the remaining fragments of a
-// mismatched batch keep their Japanese text (the same trade-off
-// the translation splice makes for headings), so the translation
-// still lands and is stamped fresh instead of being re-attempted
-// on every run.
+// Per-article limit on extra calls after a batch loses its boundaries.
+// Exhaustion aborts the translation, so a partly translated body cannot be
+// written to the language snapshot or stamped as up to date.
 export const TRANSLATE_RETRY_BUDGET = 50;
 
 // The `lang` request parameter: only the exact values 'en' and
@@ -1363,9 +1355,9 @@ export const splitMarkdownSegments_ = (markdown) => {
  * LanguageApp target code). Prose fragments are batched into
  * LanguageApp calls of at most TRANSLATE_CHUNK_CHARS (fragments
  * travel newline-joined and are split back; a batch whose line
- * count does not survive the round trip is retried fragment by
- * fragment, up to TRANSLATE_RETRY_BUDGET retries per article —
- * fragments past the budget keep their Japanese text). Throws on
+ * count does not survive the round trip is retried with numbered
+ * boundaries, then fragment by fragment if necessary. Extra calls
+ * share TRANSLATE_RETRY_BUDGET per article. Throws on
  * any translation failure — callers keep
  * the previous snapshot in that case. An optional deadline
  * (epoch ms) aborts the translation between batches the same
@@ -1382,22 +1374,59 @@ export const translateMarkdown_ = (markdown, target, deadline) => {
   let batch = [];
   let batchLen = 0;
   let retriesLeft = TRANSLATE_RETRY_BUDGET;
+  const call = (text, retry = false) => {
+    if (deadline && Date.now() > deadline) throw new Error('Translation deadline exceeded');
+    if (retry) {
+      if (retriesLeft === 0) throw new Error('Translation retry budget exceeded');
+      retriesLeft -= 1;
+    }
+    return translateCall_(text, target);
+  };
+
+  // The provider can collapse newlines while keeping the actual prose.
+  // A second attempt uses number-checked delimiters: only accept the
+  // response when every boundary comes back intact and in order.
+  const recover = (indices) => {
+    const chunks = [];
+    let chunk = [];
+    let size = 0;
+    for (const k of indices) {
+      const markerSize = chunk.length ? String(chunk.length).length + 2 : 0;
+      if (chunk.length && size + markerSize + units[k].text.length > TRANSLATE_CHUNK_CHARS) {
+        chunks.push(chunk);
+        chunk = [];
+        size = 0;
+      }
+      size += (chunk.length ? String(chunk.length).length + 2 : 0) + units[k].text.length;
+      chunk.push(k);
+    }
+    if (chunk.length) chunks.push(chunk);
+    for (const group of chunks) {
+      if (group.length > 1 && group.every(k => !/[\uE000\uE001]/u.test(units[k].text))) {
+        const marked = group.map((k, j) => (j ? `\uE000${j}\uE001` : '') + units[k].text).join('');
+        const response = call(marked, true);
+        const parts = response.split(/\uE000(\d+)\uE001/u);
+        const intact = parts.length === group.length * 2 - 1
+          && parts.every((part, j) => (j % 2
+            ? part === String((j + 1) / 2)
+            : Boolean(part.trim()) && !/[\uE000\uE001]/u.test(part)));
+        if (intact) {
+          group.forEach((k, j) => { results[k] = parts[j * 2]; });
+          continue;
+        }
+      }
+      group.forEach(k => { results[k] = call(units[k].text, true); });
+    }
+  };
+
   const flush = () => {
     if (!batch.length) return;
-    if (deadline && Date.now() > deadline) throw new Error('Translation deadline exceeded');
     const joined = batch.map((k) => units[k].text).join('\n');
-    const lines = translateCall_(joined, target).split('\n');
-    if (lines.length === batch.length) {
+    const lines = call(joined).split('\n');
+    if (lines.length === batch.length && lines.every(line => line.trim())) {
       batch.forEach((k, j) => { results[k] = lines[j]; });
     } else {
-      batch.forEach((k) => {
-        if (retriesLeft > 0) {
-          retriesLeft -= 1;
-          results[k] = translateCall_(units[k].text, target);
-        } else {
-          results[k] = units[k].text;
-        }
-      });
+      recover(batch);
     }
     batch = [];
     batchLen = 0;
