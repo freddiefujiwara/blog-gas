@@ -666,7 +666,8 @@ const readSnapshotFileRaw_ = (fileName) => {
     if (!files.hasNext()) return null;
     const data = JSON.parse(files.next().getBlob().getDataAsString('UTF-8'));
     if (!data || !data.markdown || !Array.isArray(data.tags)) return null;
-    return { id: data.id, title: data.title, markdown: data.markdown, tags: data.tags };
+    return { id: data.id, title: data.title, markdown: data.markdown, tags: data.tags,
+      ...(data.translationComplete === true ? { translationComplete: true } : {}) };
   } catch (e) {
     log_(`Drive article cache raw read failed (${fileName}): ${e.message}`);
     return null;
@@ -677,10 +678,10 @@ export const readDriveArticleCacheRaw_ = (docId) => readSnapshotFileRaw_(`${docI
 
 export const readDriveArticleLangCacheRaw_ = (docId, lang) => readSnapshotFileRaw_(langSnapshotFileName_(docId, lang));
 
-export const writeDriveArticleLangCache_ = (article, lang) => {
+export const writeDriveArticleLangCache_ = (article, lang, complete = true) => {
   try {
     const sourceModified = DriveApp.getFileById(article.id).getLastUpdated().getTime();
-    writeJsonFile_(langSnapshotFileName_(article.id, lang), JSON.stringify({ ...article, sourceModified }));
+    writeJsonFile_(langSnapshotFileName_(article.id, lang), JSON.stringify({ ...article, sourceModified, translationComplete: complete }));
   } catch (e) {
     log_(`Drive article cache write failed (${article.id}, ${lang}): ${e.message}`);
   }
@@ -1611,7 +1612,7 @@ export const carryTranslationsOver_ = (id, previous, article, modifiedTime) => {
     if (!title) continue;
     const markdown = applyLineSplice_(old.markdown, article.markdown, indices);
     if (markdown == null) continue;
-    writeDriveArticleLangCache_({ id, title, markdown, tags: article.tags }, lang);
+    writeDriveArticleLangCache_({ id, title, markdown, tags: article.tags }, lang, old.translationComplete === true);
     recordLangTitle_(lang, id, { title, sourceModified: modifiedTime });
     carried.push({ lang, title });
   }
@@ -1644,8 +1645,8 @@ const getJapaneseArticle_ = (docId, info, cache) => {
  * An article in language `lang`: the fresh language snapshot
  * when one exists, otherwise a translation of the current
  * Japanese article, made and stored on the spot. A translation
- * failure falls back to the Japanese article (logged) rather
- * than failing the read.
+ * failure shows a confirmed complete previous translation, or marks
+ * the Japanese fallback as pending. Neither fallback is cached here.
  */
 export const getArticleForLang_ = (docId, info, lang, cache) => {
   // Language payloads live under their own cache key: the
@@ -1675,7 +1676,15 @@ export const getArticleForLang_ = (docId, info, lang, cache) => {
     return translated;
   } catch (e) {
     log_(`Document (ID:${docId}) translation failed (${lang}): ${e.message}`);
-    return article;
+    const previous = readDriveArticleLangCacheRaw_(docId, lang);
+    // Old snapshots without a completeness marker may have been made
+    // before partial translations were rejected. They are not eligible
+    // for the stale fallback (fresh snapshots are unchanged).
+    if (previous?.id === docId && previous.title && previous.translationComplete) {
+      const { translationComplete, ...content } = previous;
+      return { ...content, translationStatus: 'stale' };
+    }
+    return { ...article, translationStatus: 'pending' };
   }
 };
 

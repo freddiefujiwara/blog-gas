@@ -4140,7 +4140,7 @@ describe('Music markers', () => {
 
         Code.writeDriveArticleLangCache_({ id: 'doc-x', title: 'T-en', markdown: 'MD-en', tags: ['運営'] }, 'en');
         const saved = JSON.parse(stored.get('doc-x.en.json').content);
-        expect(saved).toEqual({ id: 'doc-x', title: 'T-en', markdown: 'MD-en', tags: ['運営'], sourceModified: MODIFIED });
+        expect(saved).toEqual({ id: 'doc-x', title: 'T-en', markdown: 'MD-en', tags: ['運営'], sourceModified: MODIFIED, translationComplete: true });
         expect(Code.readDriveArticleLangCache_('doc-x', 'en')).toEqual({ id: 'doc-x', title: 'T-en', markdown: 'MD-en', tags: ['運営'] });
         expect(Code.readDriveArticleLangCache_('doc-x', 'zh')).toBeNull();
 
@@ -4212,14 +4212,38 @@ describe('Music markers', () => {
         expect(JSON.parse(stored.get('titles-zh.json').content)['doc-x'].title).toBe('[zh-CN]題名');
       });
 
-      it('falls back to the Japanese article when translation fails', () => {
-        stored.set('doc-x.json', makeFile('doc-x.json', JSON.stringify({ id: 'doc-x', title: '題名', markdown: '本文です\n', tags: [], sourceModified: MODIFIED })));
+      it('labels the Japanese fallback as pending and does not cache it', () => {
+        stored.set('doc-x.json', makeFile('doc-x.json', JSON.stringify({ id: 'doc-x', title: '題名', markdown: '本文です', tags: [], sourceModified: MODIFIED })));
         mockLanguageApp.translate.mockImplementation(() => { throw new Error('down'); });
 
         Code.doGet({ parameter: { id: 'doc-x', lang: 'en' } });
 
-        expect(mockContentService.createTextOutput).toHaveBeenCalledWith(expect.stringContaining('"title":"題名"'));
+        expect(JSON.parse(mockContentService.createTextOutput.mock.calls.at(-1)[0])).toMatchObject({ title: '題名', translationStatus: 'pending' });
+        expect(mockCache.put).not.toHaveBeenCalledWith('doc-x:en', expect.any(String), expect.any(Number));
         expect(stored.has('doc-x.en.json')).toBe(false);
+      });
+
+      it('serves a confirmed complete previous translation without marking it current', () => {
+        stored.set('doc-x.json', makeFile('doc-x.json', JSON.stringify({ id: 'doc-x', title: '題名', markdown: '新しい本文', tags: [], sourceModified: MODIFIED })));
+        const saved = JSON.stringify({ id: 'doc-x', title: 'Previous', markdown: 'Previous body', tags: [], sourceModified: MODIFIED - 1, translationComplete: true });
+        stored.set('doc-x.en.json', makeFile('doc-x.en.json', saved));
+        mockLanguageApp.translate.mockImplementation(() => { throw new Error('down'); });
+
+        Code.doGet({ parameter: { id: 'doc-x', lang: 'en' } });
+
+        const data = JSON.parse(mockContentService.createTextOutput.mock.calls.at(-1)[0]);
+        expect(data).toEqual({ id: 'doc-x', title: 'Previous', markdown: 'Previous body', tags: [], translationStatus: 'stale' });
+        expect(mockCache.put).not.toHaveBeenCalledWith('doc-x:en', expect.any(String), expect.any(Number));
+        expect(stored.get('doc-x.en.json').content).toBe(saved);
+        expect(stored.has('titles-en.json')).toBe(false);
+      });
+
+      it('does not present a legacy unverified stale snapshot as complete', () => {
+        stored.set('doc-x.json', makeFile('doc-x.json', JSON.stringify({ id: 'doc-x', title: '題名', markdown: '新しい本文', tags: [], sourceModified: MODIFIED })));
+        stored.set('doc-x.zh.json', makeFile('doc-x.zh.json', JSON.stringify({ id: 'doc-x', title: 'Legacy', markdown: 'Mixed body', tags: [], sourceModified: MODIFIED - 1 })));
+        mockLanguageApp.translate.mockImplementation(() => { throw new Error('down'); });
+        Code.doGet({ parameter: { id: 'doc-x', lang: 'zh' } });
+        expect(JSON.parse(mockContentService.createTextOutput.mock.calls.at(-1)[0])).toMatchObject({ translationStatus: 'pending', title: '題名' });
       });
 
       it('lang=ja and unknown lang values keep the Japanese path (CacheService first)', () => {
@@ -4969,11 +4993,12 @@ describe('Music markers', () => {
 
         const japanese = JSON.stringify({ id: 'doc-x', title: '題名', markdown: '本文です\n\nhttps://example.com/new\n\n終わりです\n', tags: [] });
         expect(mockCache.put).toHaveBeenCalledWith('doc-x', japanese, Code.CACHE_TTL);
-        expect(mockContentService.createTextOutput).toHaveBeenCalledWith(japanese);
+        expect(mockContentService.createTextOutput).toHaveBeenCalledWith(JSON.stringify({ ...JSON.parse(japanese), translationStatus: 'pending' }));
 
         const en = JSON.parse(stored.get('doc-x.en.json').content);
         expect(en.markdown).toBe('[en]本文です\n\nhttps://example.com/new\n\n[en]終わりです\n');
         expect(en.sourceModified).toBe(MODIFIED);
+        expect(en.translationComplete).toBe(false);
         expect(JSON.parse(stored.get('titles-en.json').content)).toEqual({ 'doc-x': { title: 'Title EN', sourceModified: MODIFIED } });
       });
 
