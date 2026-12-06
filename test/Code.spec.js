@@ -4067,46 +4067,58 @@ describe('Music markers', () => {
         expect(out).toContain('[en]これはテストの文です。');
       });
 
-      it('falls back to per-fragment calls when a batch round trip changes the line count', () => {
-        mockLanguageApp.translate.mockImplementation((text, source, target) => {
+      const mockLostBoundaries = (text, source, target) => {
+        if (/[\n\uE000\uE001]/u.test(text)) return 'merged into one line';
+        return `[${target}]${text}`;
+      };
+
+      it('recovers long articles after the provider collapses newlines', () => {
+        mockLanguageApp.translate.mockImplementation((text) => {
           if (text.includes('\n')) return 'merged into one line';
-          return `[${target}]${text}`;
+          return text.replace(/本文(\d+)。/g, 'Paragraph $1.');
         });
+        const lines = Array.from({ length: 66 }, (_, i) => `本文${i + 1}。` + '語'.repeat(58));
+        const code = '```bash\necho "日本語はこのまま"\n```';
+        const md = [...lines.slice(0, 50), code, ...lines.slice(50)].join('\n\n');
+        const out = Code.translateMarkdown_(md, 'en');
+
+        for (let i = 1; i <= 66; i++) expect(out).toContain(`Paragraph ${i}.`);
+        expect(out).toContain(code);
+        expect(out).not.toMatch(/[\uE000\uE001]/u);
+        expect(mockLanguageApp.translate.mock.calls.length).toBeLessThan(10);
+        for (const [input] of mockLanguageApp.translate.mock.calls) {
+          expect(input.length).toBeLessThanOrEqual(Code.TRANSLATE_CHUNK_CHARS);
+          expect(input).not.toContain('echo');
+        }
+      });
+
+      it('falls back to per-fragment calls when both batch formats lose boundaries', () => {
+        mockLanguageApp.translate.mockImplementation(mockLostBoundaries);
         const out = Code.translateMarkdown_('一行目です\n\n二行目です\n', 'en');
         expect(out).toBe('[en]一行目です\n\n[en]二行目です\n');
       });
 
-      it('caps the per-fragment retries and keeps the Japanese text past the budget', () => {
+      it('rejects reordered numbered boundaries and recovers individual fragments', () => {
         mockLanguageApp.translate.mockImplementation((text, source, target) => {
           if (text.includes('\n')) return 'merged into one line';
+          if (text.includes('\uE000')) return 'third\uE0002\uE001middle\uE0001\uE001first';
           return `[${target}]${text}`;
         });
-        const count = Code.TRANSLATE_RETRY_BUDGET + 5;
-        const lines = Array.from({ length: count }, (_, i) => `その${i + 1}行目です`);
-        const out = Code.translateMarkdown_(`${lines.join('\n\n')}\n`, 'en');
-        // One batched call plus exactly TRANSLATE_RETRY_BUDGET
-        // per-fragment retries — not one call per fragment.
-        expect(mockLanguageApp.translate.mock.calls.length).toBe(1 + Code.TRANSLATE_RETRY_BUDGET);
-        const outLines = out.split('\n\n');
-        expect(outLines[0]).toBe(`[en]${lines[0]}`);
-        expect(outLines[Code.TRANSLATE_RETRY_BUDGET - 1]).toBe(`[en]${lines[Code.TRANSLATE_RETRY_BUDGET - 1]}`);
-        expect(outLines[Code.TRANSLATE_RETRY_BUDGET]).toBe(lines[Code.TRANSLATE_RETRY_BUDGET]);
-        expect(outLines[count - 1]).toBe(`${lines[count - 1]}\n`);
+        expect(Code.translateMarkdown_('最初\n\n中間\n\n最後', 'en')).toBe('[en]最初\n\n[en]中間\n\n[en]最後');
       });
 
-      it('shares the retry budget across the batches of one article', () => {
-        mockLanguageApp.translate.mockImplementation((text, source, target) => {
-          if (text.includes('\n')) return 'merged into one line';
-          return `[${target}]${text}`;
-        });
-        // 60 fragments of ~100 chars: the batching splits them
-        // into two batched calls, both of which mismatch.
+      it('aborts instead of returning partial Japanese text when retries run out', () => {
+        mockLanguageApp.translate.mockImplementation(mockLostBoundaries);
+        const lines = Array.from({ length: Code.TRANSLATE_RETRY_BUDGET + 5 }, (_, i) => `その${i + 1}行目です`);
+        expect(() => Code.translateMarkdown_(lines.join('\n\n'), 'en')).toThrow('Translation retry budget exceeded');
+        expect(mockLanguageApp.translate.mock.calls.length).toBe(1 + Code.TRANSLATE_RETRY_BUDGET);
+      });
+
+      it('shares the retry limit across batches of an article', () => {
+        mockLanguageApp.translate.mockImplementation(mockLostBoundaries);
         const lines = Array.from({ length: 60 }, (_, i) => `文${i + 1}、` + 'あ'.repeat(95));
-        const out = Code.translateMarkdown_(`${lines.join('\n\n')}\n`, 'en');
+        expect(() => Code.translateMarkdown_(lines.join('\n\n'), 'en')).toThrow('Translation retry budget exceeded');
         expect(mockLanguageApp.translate.mock.calls.length).toBe(2 + Code.TRANSLATE_RETRY_BUDGET);
-        // The tail of the second batch kept its Japanese text.
-        expect(out).toContain(lines[59]);
-        expect(out).not.toContain(`[en]${lines[59]}`);
       });
 
       it('propagates translation failures instead of returning partial output', () => {
@@ -4149,6 +4161,18 @@ describe('Music markers', () => {
           'doc-x': { title: '[zh-CN]題名', sourceModified: MODIFIED },
         });
         expect(mockLanguageApp.translate).toHaveBeenCalledWith(expect.any(String), 'ja', 'zh-CN');
+      });
+
+      it('does not replace a good snapshot or stamp a title after retries run out', () => {
+        mockDriveApp.getFolderById.mockReturnValue(articleFolder([]));
+        mockDriveApp.getFileById.mockReturnValue({ getLastUpdated: () => new Date(MODIFIED) });
+        const previous = JSON.stringify({ id: 'doc-x', title: 'Good', markdown: 'GOOD', tags: [], sourceModified: MODIFIED - 1 });
+        stored.set('doc-x.en.json', makeFile('doc-x.en.json', previous));
+        mockLanguageApp.translate.mockImplementation((text) => /[\n\uE000\uE001]/u.test(text) ? 'merged into one line' : 'Translated');
+        const markdown = Array.from({ length: 66 }, (_, i) => `本文その${i + 1}です。`).join('\n\n');
+        expect(() => Code.storeTranslatedArticle_({ id: 'doc-x', title: '題名', markdown, tags: [] }, 'en')).toThrow('Translation retry budget exceeded');
+        expect(stored.get('doc-x.en.json').content).toBe(previous);
+        expect(stored.has('titles-en.json')).toBe(false);
       });
 
       it('a failed storeTranslatedArticle_ leaves the previous snapshot untouched', () => {
