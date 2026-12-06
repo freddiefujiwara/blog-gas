@@ -112,6 +112,10 @@ components:
         markdown:
           type: string
           description: The content of the document converted to Markdown.
+        translationStatus:
+          type: string
+          enum: [stale, pending]
+          description: On a translated request, stale means a previous complete translation was returned; pending means the Markdown is the original Japanese. Absent for normal responses.
         tags:
           type: array
           description: Tags from the Doc's [[タグ：...]] marker paragraph (empty when the Doc has no marker).
