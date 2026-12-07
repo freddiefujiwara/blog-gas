@@ -3831,7 +3831,19 @@ export const extractHtmlExportTags_ = (html) => {
 };
 
 export const convertArticleViaHtmlExport_ = (id, title) => {
-  const html = DriveApp.getFileById(id).getAs(MimeType.HTML).getDataAsString('UTF-8');
+  // DriveApp.getAs(MimeType.HTML) is not supported for Google
+  // Docs; the Drive API export endpoint is (verified 2026-12-08).
+  const res = UrlFetchApp.fetch(
+    `https://www.googleapis.com/drive/v3/files/${id}/export?mimeType=text%2Fhtml`,
+    {
+      headers: { Authorization: `Bearer ${ScriptApp.getOAuthToken()}` },
+      muteHttpExceptions: true,
+    },
+  );
+  if (res.getResponseCode() !== 200) {
+    throw new Error(`Drive export HTTP ${res.getResponseCode()}`);
+  }
+  const html = res.getContentText('UTF-8');
   return {
     id,
     title,
