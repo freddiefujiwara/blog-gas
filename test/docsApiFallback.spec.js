@@ -194,11 +194,9 @@ describe('HTML export fallback conversion', () => {
 
   it('falls back to the HTML export when the Docs API is disabled', () => {
     mockDocumentApp.openById.mockImplementation(() => { throw new Error('openById failed'); });
-    mockUrlFetchApp.fetch.mockReturnValue({ getResponseCode: () => 403, getContentText: () => '' });
-    mockDriveApp.getFileById.mockReturnValue({
-      getName: () => '2026-12-08 テスト記事',
-      getAs: () => ({ getDataAsString: () => html }),
-    });
+    mockUrlFetchApp.fetch.mockImplementation((url) => (url.includes('/export?')
+      ? { getResponseCode: () => 200, getContentText: () => html }
+      : { getResponseCode: () => 403, getContentText: () => '' }));
     const article = Code.convertArticle_('doc1', '2026-12-08 テスト記事');
     expect(article.tags).toEqual(['技術']);
     expect(article.markdown).toContain('## 見出し');
