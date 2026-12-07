@@ -3530,6 +3530,316 @@ export const convertArticleViaDocsApi_ = (id, title) => {
   };
 };
 
+// Drive HTML export tier: the Docs API tier above needs the
+// Google Docs API enabled in the script's Google Cloud project,
+// which the default Apps Script project does not have (403
+// SERVICE_DISABLED, observed 2026-12-08 in both blog-gas
+// projects). Drive export needs no such enablement — the Drive
+// scope is already authorized — so a Doc neither DocumentApp
+// nor the Docs API can read is converted from its HTML export.
+// The export carries structure in tags (p, h1-h6, ul/ol/li,
+// table) and inline style in style attributes (font-weight,
+// font-style), links in href, and images as data URIs.
+export const htmlAttr_ = (attrs, name) => {
+  const m = String(attrs || '').match(new RegExp(`${name}\\s*=\\s*"([^"]*)"|${name}\\s*=\\s*'([^']*)'`, 'i'));
+  return m ? decodeHtmlEntities_(m[1] !== undefined ? m[1] : m[2]) : '';
+};
+
+export const htmlExportBlocks_ = (html) => {
+  const bodyMatch = String(html || '').match(/<body[^>]*>([\s\S]*)<\/body>/i);
+  const body = bodyMatch ? bodyMatch[1] : String(html || '');
+  const blocks = [];
+  const listStack = [];
+  let block = null;
+  let table = null;
+  let row = null;
+  const styleStack = [];
+  const currentStyle = () => styleStack.reduce((acc, s) => ({ ...acc, ...s }), {});
+  const finishBlock = () => {
+    if (!block) return;
+    block.plain = block.runs.map((r) => r.text || '').join('');
+    if (table && block.kind === 'cell') {
+      row.push(block.plain.replace(/\s+/g, ' ').trim());
+    } else if (block.plain.trim() || block.runs.some((r) => r.image)) {
+      blocks.push(block);
+    } else {
+      blocks.push({ ...block, plain: '', runs: [] });
+    }
+    block = null;
+  };
+  const tokenRe = /<(\/?)([a-zA-Z][a-zA-Z0-9]*)((?:[^>"']|"[^"]*"|'[^']*')*)\/?>|([^<]+)/g;
+  let m;
+  while ((m = tokenRe.exec(body)) !== null) {
+    if (m[4] !== undefined) {
+      if (block) {
+        const text = decodeHtmlEntities_(m[4]);
+        if (text) block.runs.push({ text, ...currentStyle() });
+      }
+      continue;
+    }
+    const closing = m[1] === '/';
+    const tag = m[2].toLowerCase();
+    const attrs = m[3] || '';
+    if (!closing && (tag === 'p' || /^h[1-6]$/.test(tag))) {
+      // A paragraph inside a table cell is the cell's content,
+      // not a new block.
+      if (block && block.kind === 'cell') continue;
+      finishBlock();
+      block = { kind: tag === 'p' ? 'p' : 'heading', level: tag === 'p' ? 0 : Number(tag[1]), runs: [] };
+    } else if (!closing && (tag === 'ul' || tag === 'ol')) {
+      listStack.push(tag);
+    } else if (closing && (tag === 'ul' || tag === 'ol')) {
+      listStack.pop();
+    } else if (!closing && tag === 'li') {
+      finishBlock();
+      block = {
+        kind: 'li',
+        bullet: listStack[listStack.length - 1] === 'ol' ? '1.' : '-',
+        nestingLevel: Math.max(0, listStack.length - 1),
+        runs: [],
+      };
+    } else if (!closing && tag === 'table') {
+      finishBlock();
+      table = [];
+    } else if (!closing && tag === 'tr' && table) {
+      row = [];
+    } else if (closing && tag === 'tr' && table && row) {
+      table.push(row);
+      row = null;
+    } else if (!closing && (tag === 'td' || tag === 'th') && table) {
+      finishBlock();
+      block = { kind: 'cell', runs: [] };
+    } else if (closing && tag === 'table' && table) {
+      finishBlock();
+      blocks.push({ kind: 'table', rows: table, plain: '', runs: [] });
+      table = null;
+    } else if (closing && (tag === 'p' || tag === 'li' || /^h[1-6]$/.test(tag) || tag === 'td' || tag === 'th')) {
+      if (tag === 'p' && block && block.kind === 'cell') continue;
+      finishBlock();
+    } else if (!closing && tag === 'br') {
+      if (block) block.runs.push({ text: '\n', ...currentStyle() });
+    } else if (!closing && tag === 'hr') {
+      finishBlock();
+      blocks.push({ kind: 'hr', plain: '', runs: [] });
+    } else if (!closing && tag === 'img') {
+      if (!block) block = { kind: 'p', level: 0, runs: [] };
+      block.runs.push({ image: { src: htmlAttr_(attrs, 'src'), alt: htmlAttr_(attrs, 'alt') } });
+    } else if (!closing && (tag === 'span' || tag === 'a' || tag === 'strong' || tag === 'b' || tag === 'em' || tag === 'i')) {
+      const style = htmlAttr_(attrs, 'style');
+      const entry = { tag };
+      if (tag === 'strong' || tag === 'b' || /font-weight\s*:\s*(bold|[6-9]00)/i.test(style)) entry.bold = true;
+      if (tag === 'em' || tag === 'i' || /font-style\s*:\s*italic/i.test(style)) entry.italic = true;
+      if (tag === 'a') {
+        const href = htmlAttr_(attrs, 'href');
+        // Google wraps external links in a redirect; unwrap it.
+        const wrapped = href.match(/^https:\/\/www\.google\.com\/url\?q=([^&]+)/);
+        entry.link = wrapped ? decodeURIComponent(wrapped[1]) : href;
+      }
+      styleStack.push(entry);
+    } else if (closing && (tag === 'span' || tag === 'a' || tag === 'strong' || tag === 'b' || tag === 'em' || tag === 'i')) {
+      for (let i = styleStack.length - 1; i >= 0; i--) {
+        if (styleStack[i].tag === tag) {
+          styleStack.splice(i, 1);
+          break;
+        }
+      }
+    }
+  }
+  finishBlock();
+  return blocks;
+};
+
+export const htmlImageToMarkdown_ = (image, grayout = false) => {
+  try {
+    const dataUri = String(image.src || '').match(/^data:([^;,]+);base64,([\s\S]+)$/);
+    let url;
+    if (dataUri) {
+      const blob = Utilities.newBlob(Utilities.base64Decode(dataUri[2]), dataUri[1]);
+      url = exportImageBlob_(blob);
+    } else if (/^https?:\/\//.test(image.src || '')) {
+      const res = UrlFetchApp.fetch(image.src, { muteHttpExceptions: true });
+      if (res.getResponseCode() !== 200) return '';
+      url = exportImageBlob_(res.getBlob());
+    } else {
+      return '';
+    }
+    const alt = (image.alt || '').replace(/[\[\]\n]/g, ' ').trim();
+    if (grayout) return `\n\n<img class="is-grayout" src="${escapeXml_(url)}" alt="${escapeXml_(alt)}">\n\n`;
+    return `\n\n![${alt}](${url})\n\n`;
+  } catch (e) {
+    log_(`Image export failed: ${e.message}`);
+    return '';
+  }
+};
+
+export const htmlBlockInlineToMarkdown_ = (block, grayoutImage = false) => {
+  const out = [];
+  let openKey = '';
+  let openLink = null;
+  const closeInline = () => {
+    if (openKey === 'link') out.push(`](${openLink})`);
+    else if (openKey === 'bi') out.push('***');
+    else if (openKey === 'b') out.push('**');
+    else if (openKey === 'i') out.push('*');
+    openKey = '';
+    openLink = null;
+  };
+  const openInline = (key, link) => {
+    if (key === 'link') out.push('[');
+    else if (key === 'bi') out.push('***');
+    else if (key === 'b') out.push('**');
+    else if (key === 'i') out.push('*');
+    openKey = key;
+    openLink = link || null;
+  };
+  for (const run of block.runs) {
+    if (run.image) {
+      closeInline();
+      out.push(htmlImageToMarkdown_(run.image, grayoutImage));
+      continue;
+    }
+    const key = run.link ? 'link' : run.bold && run.italic ? 'bi'
+      : run.bold ? 'b' : run.italic ? 'i' : '';
+    for (const seg of splitCodeSpans_((run.text || '').replace(/\r/g, ''))) {
+      if (seg.code) {
+        closeInline();
+        out.push(`\`${seg.text}\``);
+        continue;
+      }
+      const text = escapeMdInline_(seg.text);
+      if (!text) continue;
+      if (key !== openKey || (key === 'link' && run.link !== openLink)) {
+        closeInline();
+        if (key) openInline(key, run.link);
+      }
+      out.push(text);
+    }
+  }
+  closeInline();
+  return out.join('');
+};
+
+export const htmlStandaloneLinkUrl_ = (block) => {
+  if (block.runs.some((r) => r.image)) return null;
+  const trimmed = block.plain.trim();
+  if (!trimmed) return null;
+  const links = [...new Set(block.runs.filter((r) => r.text && r.text.trim()).map((r) => r.link || null))];
+  if (links.length === 1 && links[0] && trimmed === links[0] && /^https?:\/\//.test(links[0])) return links[0];
+  if (links.every((l) => !l) && /^https?:\/\/\S+$/.test(trimmed)) return trimmed;
+  return null;
+};
+
+export const htmlTableToMarkdown_ = (rows) => {
+  if (!rows.length) return '';
+  const matrix = rows.map((row) => row.map((cell) => escapeMdTable_(cell)));
+  const maxCols = Math.max(...matrix.map((row) => row.length));
+  const normalized = matrix.map((row) => [...row, ...Array(maxCols - row.length).fill('')]);
+  const [header, ...rest] = normalized;
+  return [
+    `| ${header.join(' | ')} |`,
+    `| ${Array(maxCols).fill('---').join(' | ')} |`,
+    ...rest.map((row) => `| ${row.join(' | ')} |`),
+    '',
+    '',
+  ].join('\n');
+};
+
+// The HTML-export counterpart of docBodyToMarkdown_: same
+// marker, code-fence, grayout and link-card handling.
+export const htmlExportToMarkdown_ = (html) => {
+  const blocks = htmlExportBlocks_(html);
+  ogDataByUrl_ = {};
+  grayoutCardUrls_ = {};
+  try {
+    const urls = [];
+    blocks.forEach((block, idx) => {
+      const url = htmlStandaloneLinkUrl_(block);
+      if (url && !urls.includes(url)) urls.push(url);
+      if (parseGrayoutMarker_(block.plain) && idx + 1 < blocks.length) {
+        const nextUrl = htmlStandaloneLinkUrl_(blocks[idx + 1]);
+        if (nextUrl) grayoutCardUrls_[nextUrl] = true;
+      }
+    });
+    if (urls.length) log_(`OG targets: ${urls.length} (${urls.join(', ')})`);
+    const roomUrls = urls.filter((u) => roomPostId_(u));
+    const otherUrls = urls.filter((u) => !roomPostId_(u));
+    ogDataByUrl_ = { ...resolveOgData_(otherUrls), ...resolveRoomOgData_(roomUrls) };
+  } catch (e) {
+    log_(`OG pre-resolve failed: ${e.message}`);
+    ogDataByUrl_ = {};
+    grayoutCardUrls_ = {};
+  }
+  const out = [];
+  let codeLines = null;
+  let codeFence = '';
+  const closeCodeBlock = () => {
+    out.push(`${codeFence}\n${codeLines.join('\n')}\n\`\`\`\n`);
+    codeLines = null;
+  };
+  blocks.forEach((block, idx) => {
+    if (codeLines) {
+      if (block.plain.trim() === '```') {
+        closeCodeBlock();
+        return;
+      }
+      codeLines.push(block.plain.replace(/\n$/, ''));
+      return;
+    }
+    if (block.kind === 'table') { out.push(htmlTableToMarkdown_(block.rows)); return; }
+    if (block.kind === 'hr') { out.push('\n---\n'); return; }
+    if (/^```[^\s`]*$/.test(block.plain.trim()) && !block.runs.some((r) => r.image)) {
+      codeLines = [];
+      codeFence = block.plain.trim();
+      return;
+    }
+    if (parseTagMarker_(block.plain) !== null) { out.push(''); return; }
+    if (parseGrayoutMarker_(block.plain)) { out.push(''); return; }
+    const music = parseMusicMarker_(block.plain);
+    if (music) { out.push(`${musicTrackMarkdown_(music)}\n`); return; }
+    const grayoutImage = idx > 0 && !!parseGrayoutMarker_(blocks[idx - 1].plain);
+    const text = htmlBlockInlineToMarkdown_(block, grayoutImage).trim();
+    if (!text) { out.push(''); return; }
+    if (block.kind === 'li') {
+      out.push(`${'  '.repeat(block.nestingLevel || 0)}${block.bullet} ${text}\n`);
+      return;
+    }
+    if (block.kind === 'heading') {
+      // The export carries the theme's heading weight as inline
+      // font-weight; the heading markup already says it.
+      out.push(`${'#'.repeat(block.level)} ${escapeMdInline_(block.plain.trim())}\n`);
+      return;
+    }
+    const linkUrl = htmlStandaloneLinkUrl_(block);
+    if (linkUrl && ogDataByUrl_[linkUrl]) {
+      const card = linkCardMarkdown_(linkUrl, ogDataByUrl_[linkUrl]);
+      if (card) { out.push(card); return; }
+    }
+    out.push(`${text}\n`);
+  });
+  if (codeLines) closeCodeBlock();
+  ogDataByUrl_ = {};
+  grayoutCardUrls_ = {};
+  return `${out.join('\n').replace(/\n{3,}/g, '\n\n').trim()}\n`;
+};
+
+export const extractHtmlExportTags_ = (html) => {
+  for (const block of htmlExportBlocks_(html)) {
+    const tags = parseTagMarker_(block.plain);
+    if (tags) return tags;
+  }
+  return [];
+};
+
+export const convertArticleViaHtmlExport_ = (id, title) => {
+  const html = DriveApp.getFileById(id).getAs(MimeType.HTML).getDataAsString('UTF-8');
+  return {
+    id,
+    title,
+    markdown: htmlExportToMarkdown_(html),
+    tags: extractHtmlExportTags_(html),
+  };
+};
+
 // Convert one article Doc, surviving Docs DocumentApp cannot
 // open: DocumentApp first, the Docs API second, and the
 // previous snapshot (flagged staleSnapshot) last. Throws the
@@ -3551,7 +3861,12 @@ export const convertArticle_ = (id, title) => {
   try {
     return convertArticleViaDocsApi_(id, title);
   } catch (e) {
-    log_(`Docs API conversion failed (${id}): ${e.message}`);
+    log_(`Docs API conversion failed (${id}): ${e.message}; trying HTML export`);
+  }
+  try {
+    return convertArticleViaHtmlExport_(id, title || DriveApp.getFileById(id).getName());
+  } catch (e) {
+    log_(`HTML export conversion failed (${id}): ${e.message}`);
   }
   const stale = readDriveArticleCacheRaw_(id);
   if (stale) return { ...stale, title: title || stale.title, staleSnapshot: true };

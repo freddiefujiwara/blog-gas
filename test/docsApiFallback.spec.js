@@ -38,9 +38,10 @@ global.Utilities = {
   formatDate: vi.fn().mockReturnValue(''),
   computeDigest: vi.fn().mockReturnValue([0, 15, 255, -1]),
   DigestAlgorithm: { MD5: 'MD5' },
-  newBlob: vi.fn().mockImplementation((s) => ({ getBytes: () => new Array(String(s).length) })),
+  newBlob: vi.fn().mockImplementation((s) => ({ getBytes: () => new Array(String(s).length), getContentType: () => 'image/png', setName() { return this; } })),
+  base64Decode: vi.fn().mockImplementation((s) => [...Buffer.from(s, 'base64')]),
 };
-global.MimeType = { GOOGLE_DOCS: 'GOOGLE_DOCS', PLAIN_TEXT: 'PLAIN_TEXT' };
+global.MimeType = { GOOGLE_DOCS: 'GOOGLE_DOCS', PLAIN_TEXT: 'PLAIN_TEXT', HTML: 'text/html' };
 global.UrlFetchApp = mockUrlFetchApp;
 global.LanguageApp = { translate: vi.fn((s) => s) };
 global.ScriptApp = { getOAuthToken: vi.fn().mockReturnValue('test-token') };
@@ -158,5 +159,49 @@ describe('Docs API fallback conversion', () => {
     mockUrlFetchApp.fetch.mockReturnValue({ getResponseCode: () => 500, getContentText: () => '' });
     mockDriveWithSnapshot(null);
     expect(() => Code.convertArticle_('doc1', 'タイトル')).toThrow('openById failed');
+  });
+});
+
+describe('HTML export fallback conversion', () => {
+  const html = '<html><head><style>p{}</style></head><body class="doc-content">'
+    + '<p><span>[[タグ：技術]]</span></p>'
+    + '<p><span>導入</span><span style="font-weight:700">太字</span>'
+    + '<a href="https://www.google.com/url?q=https://example.com/&amp;sa=D"><span>リンク</span></a></p>'
+    + '<h2 style="font-weight:700"><span style="font-weight:700">見出し</span></h2>'
+    + '<ul><li><span>項目1</span></li></ul>'
+    + '<ol><li><span>番号1</span></li></ol>'
+    + '<table><tr><td><p><span>列1</span></p></td><td><p><span>列2</span></p></td></tr>'
+    + '<tr><td><p><span>a</span></p></td><td><p><span>b</span></p></td></tr></table>'
+    + '</body></html>';
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockProperties.getProperty.mockImplementation((key) => TEST_CONFIG[key] ?? null);
+    mockUrlFetchApp.fetchAll.mockImplementation(() => { throw new Error('network down'); });
+  });
+
+  it('converts the HTML export like the DocumentApp path', () => {
+    const md = Code.htmlExportToMarkdown_(html);
+    expect(md).toContain('導入**太字**[リンク](https://example.com/)');
+    expect(md).toContain('## 見出し');
+    expect(md).not.toContain('## **');
+    expect(md).toContain('- 項目1');
+    expect(md).toContain('1. 番号1');
+    expect(md).toContain('| 列1 | 列2 |');
+    expect(md).not.toContain('タグ');
+    expect(Code.extractHtmlExportTags_(html)).toEqual(['技術']);
+  });
+
+  it('falls back to the HTML export when the Docs API is disabled', () => {
+    mockDocumentApp.openById.mockImplementation(() => { throw new Error('openById failed'); });
+    mockUrlFetchApp.fetch.mockReturnValue({ getResponseCode: () => 403, getContentText: () => '' });
+    mockDriveApp.getFileById.mockReturnValue({
+      getName: () => '2026-12-08 テスト記事',
+      getAs: () => ({ getDataAsString: () => html }),
+    });
+    const article = Code.convertArticle_('doc1', '2026-12-08 テスト記事');
+    expect(article.tags).toEqual(['技術']);
+    expect(article.markdown).toContain('## 見出し');
+    expect(article.staleSnapshot).toBeUndefined();
   });
 });
