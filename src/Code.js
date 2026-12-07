@@ -294,10 +294,18 @@ export const preCacheAll = () => {
       }
       if (!targetSet.has(id) && Date.now() > snapshotDeadline) continue;
       const conversionStart = Date.now();
-      const doc = DocumentApp.openById(id);
-      const title = doc.getName();
-      const article = { id, title, markdown: docBodyToMarkdown_(doc), tags: extractDocTags_(doc) };
+      const article = convertArticle_(id, titles[id]);
+      const title = article.title;
       convertedTags[id] = article.tags;
+      if (article.staleSnapshot) {
+        // Conversion failed on every tier; the previous snapshot
+        // stays as it is. Remembering the index entry keeps the
+        // article listed with its tags, but the snapshot must not
+        // be rewritten (that would stamp stale text as fresh) and
+        // the translations must not be rebuilt from it.
+        rememberIndex_(id, title, article.tags);
+        continue;
+      }
       // Read the outgoing Japanese snapshot before the write
       // below replaces it: when the reconversion changed only
       // spliceable lines, the existing translations are carried
@@ -447,8 +455,11 @@ export const refreshArticleSnapshot = (docId) => {
     console.log(`Article not found in folder: ${docId}`);
     return null;
   }
-  const doc = DocumentApp.openById(docId);
-  const article = { id: docId, title: info.title, markdown: docBodyToMarkdown_(doc), tags: extractDocTags_(doc) };
+  const article = convertArticle_(docId, info.title);
+  if (article.staleSnapshot) {
+    console.log(`Snapshot refresh failed, keeping previous snapshot: ${article.title}`);
+    return article;
+  }
   const cache = CacheService.getScriptCache();
   if (typeof cache.remove === 'function') cache.remove(docId);
   storeConvertedArticle_(article, cache);
@@ -486,8 +497,8 @@ export const dailyRSSCache = () => {
       if (driveCached) return driveCached;
       log_(`RSS Cache: Article (ID:${id}) not in cache. Fetching from DocumentApp...`);
       try {
-        const doc = DocumentApp.openById(id);
-        return { id, title: doc.getName(), markdown: docBodyToMarkdown_(doc) };
+        const article = convertArticle_(id);
+        return { id, title: article.title, markdown: article.markdown };
       } catch (e) {
         log_(`RSS Cache: Failed to fetch article ${id}: ${e.message}`);
         return null;
@@ -989,8 +1000,14 @@ export const storeConvertedArticle_ = (article, cache) => {
 // Convert only after the caller has resolved an article in the folder
 // and exhausted its caches. Authorization and lookup stay with the caller.
 const convertAndStoreArticle_ = (id, title, cache) => {
-  const doc = DocumentApp.openById(id);
-  const article = { id, title, markdown: docBodyToMarkdown_(doc), tags: extractDocTags_(doc) };
+  const article = convertArticle_(id, title);
+  if (article.staleSnapshot) {
+    // Serve the previous snapshot without storing it back:
+    // storing would stamp stale text with the Doc's current
+    // modified time and shadow every later edit.
+    const { staleSnapshot, ...served } = article;
+    return served;
+  }
   storeConvertedArticle_(article, cache);
   return article;
 };
@@ -1871,10 +1888,17 @@ export const buildTagsMap_ = (ids, cache, { scanDocs = true } = {}) => {
     try {
       tags[id] = extractDocTags_(DocumentApp.openById(id));
     } catch (e) {
-      log_(`Tags scan failed (${id}): ${e.message}`);
-      complete = false;
-      unresolved.push(id);
-      tags[id] = [];
+      // A Doc DocumentApp cannot open still has its tags in the
+      // previous snapshot; only a Doc with neither is unresolved.
+      const stale = readDriveArticleCacheRaw_(id);
+      if (stale && Array.isArray(stale.tags)) {
+        tags[id] = stale.tags;
+      } else {
+        log_(`Tags scan failed (${id}): ${e.message}`);
+        complete = false;
+        unresolved.push(id);
+        tags[id] = [];
+      }
     }
   });
   return { tags, complete, unresolved };
@@ -2566,8 +2590,9 @@ export const imageUrl_ = (fileId) => `https://lh3.googleusercontent.com/d/${file
 const md5Hex_ = (bytes) => Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, bytes)
   .map((b) => ((b + 256) % 256).toString(16).padStart(2, '0')).join('');
 
-export const exportInlineImage_ = (image) => {
-  const blob = image.getBlob();
+export const exportInlineImage_ = (image) => exportImageBlob_(image.getBlob());
+
+export const exportImageBlob_ = (blob) => {
   const digest = md5Hex_(blob.getBytes());
   const ext = ({ 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' })[blob.getContentType()] || 'png';
   const name = `img-${digest}.${ext}`;
@@ -3210,6 +3235,327 @@ export const linkCardMarkdown_ = (url, og) => {
   const domain = domainMatch ? domainMatch[1] : '';
   const cardClass = grayoutCardUrls_[url] ? 'link-card is-grayout' : 'link-card';
   return `<a class="${cardClass}" href="${escapeXml_(url)}" target="_blank" rel="noopener noreferrer">${img}<span class="link-card-body"><span class="link-card-title">${escapeXml_(title)}</span>${desc}<span class="link-card-domain">${escapeXml_(domain)}</span></span></a>\n`;
+};
+
+/** -----------------------------
+ *  Docs API fallback conversion: some Docs cannot be opened
+ *  through DocumentApp at all. A Doc produced by HTML/Word
+ *  conversion carries a Word-style theme (colored headings,
+ *  Calibri/Cambria, 90pt margins) and DocumentApp.openById
+ *  throws "Unexpected error while getting the method or
+ *  property openById on object DocumentApp" for it — observed
+ *  2026-12-08, and reproduced with the content deleted and the
+ *  margins fixed, so the named styles are the cause and the
+ *  Docs API cannot rewrite them. The same Doc reads fine
+ *  through the Docs API, so conversion falls back to the API's
+ *  structural JSON and mirrors docBodyToMarkdown_ (markers,
+ *  code fences, link cards, lists, tables, inline images).
+ *  When even that fails, the previous snapshot is served stale
+ *  instead of erroring, flagged so callers never store it back
+ *  as fresh.
+ *  ----------------------------- */
+export const DOCS_API_BASE_URL = 'https://docs.googleapis.com/v1/documents/';
+
+export const fetchDocsApiDocument_ = (id) => {
+  const res = UrlFetchApp.fetch(`${DOCS_API_BASE_URL}${encodeURIComponent(id)}`, {
+    headers: { Authorization: `Bearer ${ScriptApp.getOAuthToken()}` },
+    muteHttpExceptions: true,
+  });
+  if (res.getResponseCode() !== 200) {
+    throw new Error(`Docs API HTTP ${res.getResponseCode()}`);
+  }
+  return JSON.parse(res.getContentText());
+};
+
+// Plain text of an API paragraph, or null when it holds a
+// non-text element (an inline image, say) — the same shape
+// check paragraphPlainText_ makes for DocumentApp paragraphs.
+export const apiParagraphPlainText_ = (p) => {
+  let text = '';
+  for (const el of (p && p.elements) || []) {
+    if (!el.textRun) return null;
+    text += el.textRun.content || '';
+  }
+  return text.replace(/\r/g, '');
+};
+
+export const apiStandaloneLinkUrl_ = (p) => {
+  let text = '';
+  let linkUrl = null;
+  let hasUnlinkedText = false;
+  for (const el of (p && p.elements) || []) {
+    if (!el.textRun) return null;
+    const chunk = el.textRun.content || '';
+    if (!chunk) continue;
+    text += chunk;
+    if (!chunk.trim()) continue;
+    const link = el.textRun.textStyle && el.textRun.textStyle.link
+      ? el.textRun.textStyle.link.url : null;
+    if (!link) hasUnlinkedText = true;
+    else if (linkUrl && linkUrl !== link) return null;
+    else linkUrl = link;
+  }
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  if (!hasUnlinkedText && linkUrl && trimmed === linkUrl && /^https?:\/\//.test(linkUrl)) return linkUrl;
+  if (!linkUrl && /^https?:\/\/\S+$/.test(trimmed)) return trimmed;
+  return null;
+};
+
+// An inline image from the API JSON: fetch its contentUri and
+// export the blob exactly like a DocumentApp inline image, so
+// the snapshot references the same Drive-hosted copy either way.
+export const apiImageToMarkdown_ = (inlineObjectId, docJson, grayout = false) => {
+  try {
+    const obj = docJson.inlineObjects
+      && docJson.inlineObjects[inlineObjectId]
+      && docJson.inlineObjects[inlineObjectId].inlineObjectProperties
+      && docJson.inlineObjects[inlineObjectId].inlineObjectProperties.embeddedObject;
+    const contentUri = obj && obj.imageProperties && obj.imageProperties.contentUri;
+    if (!contentUri) return '';
+    const res = UrlFetchApp.fetch(contentUri, { muteHttpExceptions: true });
+    if (res.getResponseCode() !== 200) {
+      log_(`Image fetch failed: HTTP ${res.getResponseCode()}`);
+      return '';
+    }
+    const url = exportImageBlob_(res.getBlob());
+    const alt = ((obj.description || obj.title || '')).replace(/[\[\]\n]/g, ' ').trim();
+    if (grayout) return `\n\n<img class="is-grayout" src="${escapeXml_(url)}" alt="${escapeXml_(alt)}">\n\n`;
+    return `\n\n![${alt}](${url})\n\n`;
+  } catch (e) {
+    log_(`Image export failed: ${e.message}`);
+    return '';
+  }
+};
+
+// Bold/italic/links of an API paragraph as Markdown, mirroring
+// paragraphTextWithInlineStyles_ (adjacent same-style runs stay
+// inside one pair of markers; backtick pairs become code spans).
+export const apiParagraphInlineToMarkdown_ = (p, docJson, grayoutImage = false) => {
+  const out = [];
+  let openKey = '';
+  let openLink = null;
+  const closeInline = () => {
+    if (openKey === 'link') out.push(`](${openLink})`);
+    else if (openKey === 'bi') out.push('***');
+    else if (openKey === 'b') out.push('**');
+    else if (openKey === 'i') out.push('*');
+    openKey = '';
+    openLink = null;
+  };
+  const openInline = (key, link) => {
+    if (key === 'link') out.push('[');
+    else if (key === 'bi') out.push('***');
+    else if (key === 'b') out.push('**');
+    else if (key === 'i') out.push('*');
+    openKey = key;
+    openLink = link || null;
+  };
+  for (const el of (p && p.elements) || []) {
+    if (el.inlineObjectElement) {
+      closeInline();
+      out.push(apiImageToMarkdown_(el.inlineObjectElement.inlineObjectId, docJson, grayoutImage));
+      continue;
+    }
+    if (el.horizontalRule) {
+      closeInline();
+      out.push('\n---\n');
+      continue;
+    }
+    if (!el.textRun) continue;
+    const style = el.textRun.textStyle || {};
+    const link = style.link ? style.link.url : null;
+    const key = link ? 'link' : style.bold && style.italic ? 'bi'
+      : style.bold ? 'b' : style.italic ? 'i' : '';
+    const chunk = (el.textRun.content || '').replace(/\r/g, '').replace(/\n$/, '');
+    if (!chunk) continue;
+    for (const seg of splitCodeSpans_(chunk)) {
+      if (seg.code) {
+        closeInline();
+        out.push(`\`${seg.text}\``);
+        continue;
+      }
+      const text = escapeMdInline_(seg.text);
+      if (!text) continue;
+      if (key !== openKey || (key === 'link' && link !== openLink)) {
+        closeInline();
+        if (key) openInline(key, link);
+      }
+      out.push(text);
+    }
+  }
+  closeInline();
+  return out.join('');
+};
+
+export const apiTableToMarkdown_ = (table) => {
+  const rows = (table && table.tableRows) || [];
+  if (!rows.length) return '';
+  const matrix = rows.map((row) => (row.tableCells || []).map((cell) =>
+    escapeMdTable_(((cell.content || [])
+      .map((c) => (c.paragraph ? (apiParagraphPlainText_(c.paragraph) || '') : ''))
+      .join(' ')).replace(/\n+/g, ' ').trim())));
+  const maxCols = Math.max(...matrix.map((row) => row.length));
+  const normalized = matrix.map((row) => [...row, ...Array(maxCols - row.length).fill('')]);
+  const [header, ...rest] = normalized;
+  return [
+    `| ${header.join(' | ')} |`,
+    `| ${Array(maxCols).fill('---').join(' | ')} |`,
+    ...rest.map((row) => `| ${row.join(' | ')} |`),
+    '',
+    '',
+  ].join('\n');
+};
+
+export const apiHeadingPrefix_ = (namedStyleType) => ({
+  HEADING_1: '#',
+  HEADING_2: '##',
+  HEADING_3: '###',
+  HEADING_4: '####',
+  HEADING_5: '#####',
+  HEADING_6: '######',
+}[namedStyleType] || '');
+
+export const apiListBullet_ = (docJson, bullet) => {
+  const levels = docJson.lists && bullet && docJson.lists[bullet.listId]
+    && docJson.lists[bullet.listId].listProperties
+    && docJson.lists[bullet.listId].listProperties.nestingLevels;
+  const level = levels && levels[bullet.nestingLevel || 0];
+  const glyphType = (level && level.glyphType) || '';
+  return /DECIMAL|ALPHA|ROMAN/.test(glyphType) ? '1.' : '-';
+};
+
+// The Docs API counterpart of docBodyToMarkdown_: same marker,
+// code-fence, grayout and link-card handling over the API's
+// structural JSON instead of DocumentApp elements.
+export const docsApiDocToMarkdown_ = (docJson) => {
+  const content = (docJson.body && docJson.body.content) || [];
+  ogDataByUrl_ = {};
+  grayoutCardUrls_ = {};
+  try {
+    const urls = [];
+    content.forEach((c, idx) => {
+      if (!c.paragraph) return;
+      const url = apiStandaloneLinkUrl_(c.paragraph);
+      if (url && !urls.includes(url)) urls.push(url);
+      if (parseGrayoutMarker_(apiParagraphPlainText_(c.paragraph)) && idx + 1 < content.length) {
+        const next = content[idx + 1];
+        if (next.paragraph) {
+          const nextUrl = apiStandaloneLinkUrl_(next.paragraph);
+          if (nextUrl) grayoutCardUrls_[nextUrl] = true;
+        }
+      }
+    });
+    if (urls.length) log_(`OG targets: ${urls.length} (${urls.join(', ')})`);
+    const roomUrls = urls.filter((u) => roomPostId_(u));
+    const otherUrls = urls.filter((u) => !roomPostId_(u));
+    ogDataByUrl_ = { ...resolveOgData_(otherUrls), ...resolveRoomOgData_(roomUrls) };
+  } catch (e) {
+    log_(`OG pre-resolve failed: ${e.message}`);
+    ogDataByUrl_ = {};
+    grayoutCardUrls_ = {};
+  }
+  const out = [];
+  let codeLines = null;
+  let codeFence = '';
+  const closeCodeBlock = () => {
+    out.push(`${codeFence}\n${codeLines.join('\n')}\n\`\`\`\n`);
+    codeLines = null;
+  };
+  content.forEach((c, idx) => {
+    if (codeLines) {
+      const raw = c.paragraph ? apiParagraphPlainText_(c.paragraph) : null;
+      if (raw !== null && raw.trim() === '```') {
+        closeCodeBlock();
+        return;
+      }
+      codeLines.push(raw === null ? '' : raw.replace(/\n$/, ''));
+      return;
+    }
+    if (!c.paragraph) {
+      if (c.table) out.push(apiTableToMarkdown_(c.table));
+      return;
+    }
+    const p = c.paragraph;
+    const raw = apiParagraphPlainText_(p);
+    if (raw !== null && /^```[^\s`]*$/.test(raw.trim())) {
+      codeLines = [];
+      codeFence = raw.trim();
+      return;
+    }
+    if (parseTagMarker_(raw) !== null) { out.push(''); return; }
+    if (parseGrayoutMarker_(raw)) { out.push(''); return; }
+    const music = parseMusicMarker_(raw);
+    if (music) { out.push(`${musicTrackMarkdown_(music)}\n`); return; }
+    const grayoutImage = idx > 0 && content[idx - 1].paragraph
+      && !!parseGrayoutMarker_(apiParagraphPlainText_(content[idx - 1].paragraph));
+    const text = apiParagraphInlineToMarkdown_(p, docJson, grayoutImage).trim();
+    if (!text) { out.push(''); return; }
+    if (p.bullet) {
+      const indent = '  '.repeat(p.bullet.nestingLevel || 0);
+      out.push(`${indent}${apiListBullet_(docJson, p.bullet)} ${text}\n`);
+      return;
+    }
+    const prefix = apiHeadingPrefix_(p.paragraphStyle && p.paragraphStyle.namedStyleType);
+    if (prefix) { out.push(`${prefix} ${text}\n`); return; }
+    const linkUrl = apiStandaloneLinkUrl_(p);
+    if (linkUrl && ogDataByUrl_[linkUrl]) {
+      const card = linkCardMarkdown_(linkUrl, ogDataByUrl_[linkUrl]);
+      if (card) { out.push(card); return; }
+    }
+    out.push(`${text}\n`);
+  });
+  if (codeLines) closeCodeBlock();
+  ogDataByUrl_ = {};
+  grayoutCardUrls_ = {};
+  return `${out.join('\n').replace(/\n{3,}/g, '\n\n').trim()}\n`;
+};
+
+export const extractApiDocTags_ = (docJson) => {
+  for (const c of (docJson.body && docJson.body.content) || []) {
+    if (!c.paragraph) continue;
+    const tags = parseTagMarker_(apiParagraphPlainText_(c.paragraph));
+    if (tags) return tags;
+  }
+  return [];
+};
+
+export const convertArticleViaDocsApi_ = (id, title) => {
+  const docJson = fetchDocsApiDocument_(id);
+  return {
+    id,
+    title: title || docJson.title,
+    markdown: docsApiDocToMarkdown_(docJson),
+    tags: extractApiDocTags_(docJson),
+  };
+};
+
+// Convert one article Doc, surviving Docs DocumentApp cannot
+// open: DocumentApp first, the Docs API second, and the
+// previous snapshot (flagged staleSnapshot) last. Throws the
+// DocumentApp error only when no tier produced anything.
+export const convertArticle_ = (id, title) => {
+  let docError = null;
+  try {
+    const doc = DocumentApp.openById(id);
+    return {
+      id,
+      title: title || doc.getName(),
+      markdown: docBodyToMarkdown_(doc),
+      tags: extractDocTags_(doc),
+    };
+  } catch (e) {
+    docError = e;
+    log_(`DocumentApp conversion failed (${id}): ${e.message}; trying Docs API`);
+  }
+  try {
+    return convertArticleViaDocsApi_(id, title);
+  } catch (e) {
+    log_(`Docs API conversion failed (${id}): ${e.message}`);
+  }
+  const stale = readDriveArticleCacheRaw_(id);
+  if (stale) return { ...stale, title: title || stale.title, staleSnapshot: true };
+  throw docError;
 };
 
 /** -----------------------------
