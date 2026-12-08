@@ -373,6 +373,7 @@ export const preCacheAll = () => {
   }
 
   pruneOrphanSnapshots_(allIds);
+  pruneOrphanImages_();
   stageLog('cleanup');
 
   // Warm the tags map (every article, not only the ones converted
@@ -1049,6 +1050,73 @@ export const pruneOrphanSnapshots_ = (liveIds) => {
     }
   } catch (e) {
     log_(`Snapshot prune failed: ${e.message}`);
+  }
+};
+
+/**
+ * Orphan images: every conversion exports inline images into the
+ * images folder under a content-hash name, so an edited or
+ * removed image leaves its previous export behind, anyone-with-
+ * link forever. Trash exports no snapshot references, once they
+ * are a day old (the grace covers a conversion whose snapshot
+ * has not landed yet). Runs from preCacheAll, throttled to once
+ * per ORPHAN_IMAGE_PRUNE_INTERVAL_MS so an orphan is gone well
+ * within 24 hours without scanning every snapshot each run.
+ * Aborts without trashing anything when the reference scan
+ * finds no snapshots or no references — that means the scan
+ * broke, not that every image is an orphan.
+ */
+export const ORPHAN_IMAGE_MIN_AGE_MS = 24 * 60 * 60 * 1000;
+export const ORPHAN_IMAGE_PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+export const ORPHAN_IMAGE_PRUNE_LIMIT = 100;
+
+export const referencedImageIds_ = () => {
+  const ids = new Set();
+  let snapshots = 0;
+  const files = getArticleCacheFolder_().getFiles();
+  while (files.hasNext()) {
+    const file = files.next();
+    if (!file.getName().endsWith('.json')) continue;
+    let data;
+    try {
+      data = JSON.parse(file.getBlob().getDataAsString('UTF-8'));
+    } catch (e) {
+      continue;
+    }
+    if (!data || typeof data.markdown !== 'string') continue;
+    snapshots++;
+    for (const match of data.markdown.matchAll(/lh3\.googleusercontent\.com\/d\/([\w-]+)/g)) {
+      ids.add(match[1]);
+    }
+  }
+  return { ids, snapshots };
+};
+
+export const pruneOrphanImages_ = (now = Date.now()) => {
+  try {
+    const props = PropertiesService.getScriptProperties();
+    const lastAt = Number(props.getProperty('ORPHAN_IMAGE_PRUNE_LAST_AT') || 0);
+    if (now - lastAt < ORPHAN_IMAGE_PRUNE_INTERVAL_MS) return 0;
+    const { ids, snapshots } = referencedImageIds_();
+    if (!snapshots || !ids.size) {
+      log_(`Orphan image prune skipped: ${snapshots} snapshots, ${ids.size} references`);
+      return 0;
+    }
+    let trashed = 0;
+    const files = getImageFolder_().getFiles();
+    while (files.hasNext() && trashed < ORPHAN_IMAGE_PRUNE_LIMIT) {
+      const file = files.next();
+      if (ids.has(file.getId())) continue;
+      if (now - file.getDateCreated().getTime() < ORPHAN_IMAGE_MIN_AGE_MS) continue;
+      file.setTrashed(true);
+      trashed++;
+    }
+    props.setProperty('ORPHAN_IMAGE_PRUNE_LAST_AT', String(now));
+    if (trashed) log_(`Orphan images trashed: ${trashed}`);
+    return trashed;
+  } catch (e) {
+    log_(`Orphan image prune failed: ${e.message}`);
+    return 0;
   }
 };
 
