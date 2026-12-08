@@ -3183,6 +3183,7 @@ describe('Code.js', () => {
     it('recognises the LanguageApp daily-quota error', () => {
       expect(Code.isTranslateQuotaError_(new Error('Service invoked too many times for one day: translate'))).toBe(true);
       expect(Code.isTranslateQuotaError_(new Error('Translation deadline exceeded'))).toBe(false);
+      expect(Code.isTranslateQuotaError_(new Error('Service invoked too many times in a short time: translate. Try Utilities.sleep(1000) between calls.'))).toBe(false);
       expect(Code.isTranslateQuotaStop_(new Error('Service invoked too many times for one day: translate'))).toBe(true);
     });
 
