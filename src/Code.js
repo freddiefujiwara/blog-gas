@@ -1269,7 +1269,12 @@ export const TRANSLATE_QUOTA_DATE_PROPERTY = 'TRANSLATE_QUOTA_EXHAUSTED_DATE';
 
 export const translateQuotaDay_ = () => Utilities.formatDate(new Date(), 'America/Los_Angeles', 'yyyy-MM-dd');
 
-export const isTranslateQuotaError_ = (e) => /too many times/i.test(String((e && e.message) || e || ''));
+// Only the daily-quota wording counts. The short-term rate
+// limit ("...too many times in a short time...") must not trip
+// the day-long guard: on 2026-12-08 a huge article's
+// retranslation hit that limit and blocked every translation
+// until the Pacific date rolled over.
+export const isTranslateQuotaError_ = (e) => /too many times for one day/i.test(String((e && e.message) || e || ''));
 
 export const translateQuotaBlocked_ = () => scriptProperty_(TRANSLATE_QUOTA_DATE_PROPERTY) === translateQuotaDay_();
 
