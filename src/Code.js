@@ -178,6 +178,7 @@ export const preCacheAll = (forceDispatch = false) => {
     for (const lang of langs) {
       if (quotaExhausted) return;
       if (langEntryFresh_(lang, id)) continue;
+      if (translateCoolingDown_(id, lang)) continue;
       if (!targetSet.has(id) && Date.now() > snapshotDeadline) continue;
       if (!counted) {
         if (perRunLimit > 0 && translatedThisRun >= perRunLimit) return;
@@ -199,6 +200,7 @@ export const preCacheAll = (forceDispatch = false) => {
         console.log(`Translated: ${translated.title} (${lang})`);
       } catch (e) {
         if (isTranslateQuotaStop_(e)) quotaExhausted = true;
+        else markTranslateFailed_(id, lang);
         console.error(`Failed to translate ID:${id} (${lang}): ${e.message}`);
       }
     }
@@ -1267,6 +1269,38 @@ const QUOTA_BLOCKED_MESSAGE = 'LanguageApp daily quota already exhausted today; 
 // quota error itself or the gate's refusal after it tripped.
 export const isTranslateQuotaStop_ = (e) => isTranslateQuotaError_(e)
   || String((e && e.message) || e || '') === QUOTA_BLOCKED_MESSAGE;
+
+// A failed article translation cools down for six hours before
+// the batch retries it. Without this, one huge article that
+// keeps failing (short-term rate limit, retry budget) is
+// retried every ten minutes and burns the daily quota that
+// new articles need (2026-12-09: the belongings list failed
+// 56 times in one Pacific day). The map is keyed by
+// article id and language, valued by the failure epoch ms.
+export const TRANSLATE_FAIL_COOLDOWN_PROPERTY = 'TRANSLATE_FAIL_COOLDOWN';
+export const TRANSLATE_FAIL_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+
+export const translateCooldowns_ = () => {
+  try {
+    return JSON.parse(scriptProperty_(TRANSLATE_FAIL_COOLDOWN_PROPERTY) || '{}');
+  } catch (e) {
+    return {};
+  }
+};
+
+export const translateCoolingDown_ = (id, lang, now = Date.now()) => {
+  const at = translateCooldowns_()[`${id}:${lang}`];
+  return typeof at === 'number' && now - at < TRANSLATE_FAIL_COOLDOWN_MS;
+};
+
+export const markTranslateFailed_ = (id, lang, now = Date.now()) => {
+  try {
+    const map = translateCooldowns_();
+    map[`${id}:${lang}`] = now;
+    PropertiesService.getScriptProperties()
+      .setProperty(TRANSLATE_FAIL_COOLDOWN_PROPERTY, JSON.stringify(map));
+  } catch (e) { /* best-effort */ }
+};
 
 const translateCall_ = (text, target) => {
   let result;
