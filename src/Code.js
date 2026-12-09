@@ -31,7 +31,7 @@ export const IMAGE_FOLDER_NAME = 'images';
 /**
  * [Batch Process] Run periodically to update properties
  */
-export const preCacheAll = () => {
+export const preCacheAll = (forceDispatch = false) => {
   PropertiesService.getScriptProperties().deleteProperty('DEBUG_LOGS');
   console.log('Logs cleared');
 
@@ -424,7 +424,7 @@ export const preCacheAll = () => {
   // published since the previous run. Fully best-effort: a failure
   // here is logged and never fails the cache refresh itself.
   try {
-    dispatchOgpGenerationForNewArticles_(allIds, reconvertedIds.filter((id) => !config.pinnedIds.includes(id)));
+    dispatchOgpGenerationForNewArticles_(allIds, forceDispatch ? allIds : reconvertedIds.filter((id) => !config.pinnedIds.includes(id)));
   } catch (e) {
     console.error(`OGP dispatch check failed: ${e.message}`);
   }
@@ -2385,12 +2385,26 @@ export const articleShareResponse_ = (params) => {
   }
 };
 
+
+// Immediate ingest for publication: runs the same pass as the
+// 10-minute trigger right away and forces shell regeneration,
+// so a just-published article gets its translation and OGP
+// without waiting for the next scheduled run. Guarded by the
+// PUBLISH_NOW_TOKEN script property; unset means disabled.
+export const publishNowResponse_ = (params) => {
+  const token = scriptProperty_('PUBLISH_NOW_TOKEN');
+  if (!token || params.token !== token) return { error: 'unauthorized' };
+  preCacheAll(true);
+  return { ok: true };
+};
+
 export const doPost = (e) => {
   try {
     // text/plain JSON avoids putting either credential in a URL.
     const raw = e?.postData?.contents || '';
     if (!raw || raw.length > 2048) return json_(articleShareDenied_());
     const params = JSON.parse(raw);
+    if (params.action === 'publish_now') return json_(publishNowResponse_(params));
     return json_(articleShareResponse_(params));
   } catch (_) {
     return json_(articleShareDenied_());
