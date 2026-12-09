@@ -144,7 +144,7 @@ describe('Code.js', () => {
       Code.preCacheAll();
 
       const logged = global.console.log.mock.calls.map((args) => String(args[0]));
-      for (const label of ['list/titles', 'articles', 'cleanup', 'tags', 'ogp dispatch', 'translation status']) {
+      for (const label of ['list/titles', 'articles', 'cleanup', 'tags', 'ogp dispatch']) {
         expect(logged.some((line) => line.startsWith(`Stage ${label}`))).toBe(true);
       }
       expect(logged.some((line) => line.includes('articles (0 checked, 0 reconverted)'))).toBe(true);
@@ -346,7 +346,7 @@ describe('Code.js', () => {
   });
 
   describe('doGet', () => {
-    it('should return a list of doc IDs and article_cache from cache if available (up to 10 articles)', () => {
+    it('should return ids, titles and tags without article bodies', () => {
       const allIds = Array.from({ length: 15 }, (_, i) => `id${i}`);
       const articleCacheInMock = {};
       const expectedArticleCache = [];
@@ -376,68 +376,10 @@ describe('Code.js', () => {
       Code.doGet({ parameter: {} });
 
       expect(mockCache.get).toHaveBeenCalledWith('0');
-      expect(mockCache.getAll).toHaveBeenCalledWith(allIds.slice(0, Code.PRE_CACHE_LIMIT));
       expect(mockContentService.createTextOutput).toHaveBeenCalledWith(JSON.stringify({
         ids: allIds,
         titles: allTitles,
-        article_cache: expectedArticleCache,
         tags: allTags,
-      }));
-    });
-
-    it.each([
-      ['a missing', {}],
-      ['a malformed', { id1: '{not json' }],
-    ])('converts and stores a list article with %s cache entry and no snapshot', (_case, cachedArticles) => {
-      mockCache.get.mockReturnValue(null);
-      mockCache.getAll.mockReturnValue(cachedArticles);
-
-      const mockFiles = [
-        { getId: () => 'id1', getName: () => 'Doc 1' },
-      ];
-      let index = 0;
-      const mockIterator = {
-        hasNext: () => index < mockFiles.length,
-        next: () => mockFiles[index++],
-      };
-      const mockFolder = {
-        getFilesByType: vi.fn().mockReturnValue(mockIterator),
-      };
-      mockDriveApp.getFolderById.mockReturnValue(mockFolder);
-
-      // Mock getDocInfoInFolder_ and openById for the article fetch
-      const mockParentsIterator = {
-        hasNext: vi.fn().mockReturnValueOnce(true).mockReturnValue(false),
-        next: vi.fn().mockReturnValue({ getId: () => TEST_FOLDER_ID }),
-      };
-      const mockFile = {
-        getMimeType: () => mockMimeType.GOOGLE_DOCS,
-        getParents: () => mockParentsIterator,
-        getName: () => 'Doc 1',
-      };
-      mockDriveApp.getFileById.mockReturnValue(mockFile);
-
-      const mockDoc = {
-        getName: () => 'Doc 1',
-        getBody: () => ({
-          getNumChildren: () => 0,
-        }),
-      };
-      mockDocumentApp.openById.mockReturnValue(mockDoc);
-
-      const mockTextOutput = {
-        setMimeType: vi.fn().mockReturnThis(),
-      };
-      mockContentService.createTextOutput.mockReturnValue(mockTextOutput);
-
-      const e = { parameter: {} };
-      Code.doGet(e);
-
-      expect(mockDriveApp.getFolderById).toHaveBeenCalledWith(TEST_FOLDER_ID);
-      const article = { id: 'id1', title: 'Doc 1', markdown: '\n', tags: [] };
-      expect(mockCache.put).toHaveBeenCalledWith('id1', JSON.stringify(article), Code.CACHE_TTL);
-      expect(mockContentService.createTextOutput).toHaveBeenCalledWith(JSON.stringify({
-        ids: ['id1'], titles: { id1: 'Doc 1' }, article_cache: [article], tags: { id1: [] },
       }));
     });
 
@@ -599,46 +541,6 @@ describe('Code.js', () => {
       expect(xml).toContain('<title>Stored Article</title>');
     });
 
-    it('should handle article fetch errors and continue', () => {
-      mockCache.get.mockImplementation((key) => ({
-        '0': JSON.stringify(['id1', 'id2']),
-        titles: JSON.stringify({ id1: 'Doc id1', id2: 'Doc id2' }),
-      })[key] ?? null);
-      mockCache.getAll.mockReturnValue({}); // Miss both
-
-      // Mock both to exist in folder
-      mockDriveApp.getFileById.mockImplementation((id) => {
-        return {
-          getMimeType: () => mockMimeType.GOOGLE_DOCS,
-          getParents: () => ({
-            hasNext: () => true,
-            next: () => ({ getId: () => TEST_FOLDER_ID })
-          }),
-          getName: () => 'Doc ' + id
-        };
-      });
-
-      mockDocumentApp.openById.mockImplementation((id) => {
-        if (id === 'id1') throw new Error('Open Error');
-        return {
-          getName: () => 'Doc 2',
-          getBody: () => ({ getNumChildren: () => 0 })
-        };
-      });
-
-      const mockTextOutput = { setMimeType: vi.fn().mockReturnThis() };
-      mockContentService.createTextOutput.mockReturnValue(mockTextOutput);
-
-      Code.doGet({});
-
-      expect(global.console.log).toHaveBeenCalledWith(expect.stringContaining('Error fetching article id1: Open Error'));
-      // Should still have id2 in article_cache
-      const response = JSON.parse(mockContentService.createTextOutput.mock.calls[0][0]);
-      expect(response.article_cache).toHaveLength(1);
-      expect(response.article_cache[0].id).toBe('id2');
-    });
-
-
     it('should handle null e or e.parameter', () => {
       mockCache.get.mockReturnValue(JSON.stringify([]));
       mockCache.getAll.mockReturnValue({});
@@ -660,6 +562,11 @@ describe('Code.js', () => {
       mockCache.get.mockImplementation((key) => {
         if (key === docId) return cachedPayload;
         return null;
+      });
+      mockDriveApp.getFileById.mockReturnValue({
+        getMimeType: () => mockMimeType.GOOGLE_DOCS,
+        getParents: () => ({ hasNext: () => true, next: () => ({ getId: () => TEST_FOLDER_ID }) }),
+        getName: () => 'Cached Title',
       });
 
       const mockTextOutput = {
@@ -3052,13 +2959,11 @@ describe('Code.js', () => {
 
       Code.preCacheAll();
 
-      // One stored file per article, plus the snapshot index,
-      // the OGP dispatch record and the translation-status
-      // snapshot the run refreshes at the end.
-      expect(stored.size).toBe(Code.PRE_CACHE_LIMIT + 5);
+      // One stored file per article, plus the snapshot index
+      // and the OGP dispatch record.
+      expect(stored.size).toBe(Code.PRE_CACHE_LIMIT + 4);
       expect(stored.has('index.json')).toBe(true);
       expect(stored.has(Code.OGP_DISPATCH_FILE_NAME)).toBe(true);
-      expect(stored.has(Code.TRANSLATION_STATUS_FILE_NAME)).toBe(true);
       const docPuts = mockCache.put.mock.calls.filter((c) => String(c[0]).startsWith('id'));
       expect(docPuts).toHaveLength(Code.PRE_CACHE_LIMIT);
     });
@@ -5337,179 +5242,6 @@ describe('Translation status endpoint', () => {
     const second = callStatus();
     expect(second.generatedAt).toBe(first.generatedAt);
     expect(second.articles[0].en).toBe('fresh');
-  });
-
-  it('refreshes a persisted snapshot older than the refresh threshold, and leaves a fresh one alone', () => {
-    docFiles = [docFile('id-a', '2026-01-01 A')];
-    putSnapshot('id-a', null, MODIFIED);
-    putSnapshot('id-a', 'en', MODIFIED - 9);
-    const staleGeneratedAt = new Date(Date.now() - Code.TRANSLATION_STATUS_REFRESH_MS - 60000).toISOString();
-    putFile('translation-status.json', {
-      generatedAt: staleGeneratedAt,
-      total: 1,
-      languages: { en: { fresh: 1, stale: 0, missing: 0 }, zh: { fresh: 1, stale: 0, missing: 0 } },
-      articles: [{ id: 'id-a', title: '2026-01-01 A', en: 'fresh', zh: 'fresh' }],
-    });
-
-    Code.refreshTranslationStatusSnapshot_();
-
-    // Recomputed from the snapshots: en is stale now, zh missing.
-    const refreshed = JSON.parse(stored.get('translation-status.json').at(-1).content);
-    expect(refreshed.generatedAt).not.toBe(staleGeneratedAt);
-    expect(refreshed.articles[0].en).toBe('stale');
-    expect(refreshed.articles[0].zh).toBe('missing');
-
-    // A snapshot inside the threshold is left untouched. (The
-    // refreshed content is re-stored as a fresh file first: this
-    // mock's getBlob cannot see setContent updates, while in
-    // production the refreshed snapshot is what reads return.)
-    stored.set('translation-status.json', []);
-    putFile('translation-status.json', refreshed);
-    Code.refreshTranslationStatusSnapshot_();
-    expect(stored.get('translation-status.json')).toHaveLength(1);
-    const untouched = JSON.parse(stored.get('translation-status.json')[0].content);
-    expect(untouched.generatedAt).toBe(refreshed.generatedAt);
-  });
-});
-
-describe('List payload persistence', () => {
-  const MODIFIED = 1700000000000;
-  // File name -> every copy under that name (duplicates included).
-  const stored = new Map();
-  let copySeq = 0;
-  const makeFile = (name, content) => {
-    const fid = `file-${++copySeq}`;
-    return {
-      name,
-      content,
-      getId: () => fid,
-      getName: () => name,
-      getBlob: () => ({ getDataAsString: () => content }),
-      setContent: vi.fn(function (c) { this.content = c; }),
-      setTrashed: vi.fn(),
-    };
-  };
-  const putFile = (name, data) => {
-    const content = typeof data === 'string' ? data : JSON.stringify(data);
-    const f = makeFile(name, content);
-    stored.set(name, [...(stored.get(name) || []), f]);
-    return f;
-  };
-  const cacheFolder = {
-    getFilesByName: vi.fn((name) => {
-      const copies = stored.get(name) || [];
-      let i = 0;
-      return { hasNext: () => i < copies.length, next: () => copies[i++] };
-    }),
-    getFiles: vi.fn(() => {
-      const all = [...stored.values()].flat();
-      let i = 0;
-      return { hasNext: () => i < all.length, next: () => all[i++] };
-    }),
-    createFile: vi.fn((name, content) => putFile(name, content)),
-  };
-  const ARTICLE = { id: 'id-a', title: '2026-01-01 A', markdown: 'MD', tags: ['技術'] };
-  const INDEX = { 'id-a': { sourceModified: MODIFIED, title: '2026-01-01 A', tags: ['技術'] } };
-  const PAYLOAD = {
-    ids: ['id-a'],
-    titles: { 'id-a': '2026-01-01 A' },
-    article_cache: [ARTICLE],
-    tags: { 'id-a': ['技術'] },
-  };
-  const callList = () => {
-    Code.doGet({ parameter: {} });
-    const call = mockContentService.createTextOutput.mock.calls.at(-1);
-    return JSON.parse(call[0]);
-  };
-
-  beforeEach(() => {
-    vi.clearAllMocks();
-    stored.clear();
-    copySeq = 0;
-    mockProperties.getProperty.mockImplementation((key) => TEST_CONFIG[key] ?? null);
-    mockContentService.createTextOutput.mockReturnValue({ setMimeType: vi.fn().mockReturnThis() });
-    mockDriveApp.getFolderById.mockImplementation(() => ({
-      getFilesByType: vi.fn(() => ({ hasNext: () => false })),
-      getFoldersByName: vi.fn(() => ({ hasNext: () => true, next: () => cacheFolder })),
-    }));
-    mockDriveApp.getFileById.mockImplementation(() => ({
-      getLastUpdated: () => new Date(MODIFIED),
-    }));
-    mockCache.get.mockReturnValue(null);
-    mockCache.getAll.mockReturnValue({});
-  });
-
-  it('stores a payload and reads it back while the index is unchanged', () => {
-    putFile('index.json', INDEX);
-
-    Code.storeListPayload_(PAYLOAD);
-
-    expect(stored.has('list-payload.json')).toBe(true);
-    expect(Code.readValidListPayload_()).toEqual(PAYLOAD);
-  });
-
-  it('rejects the stored payload once the index state moves on', () => {
-    putFile('index.json', INDEX);
-    Code.storeListPayload_(PAYLOAD);
-    expect(Code.readValidListPayload_()).toEqual(PAYLOAD);
-
-    // The article was reconverted: its index entry carries a new
-    // sourceModified, so the stored payload no longer matches.
-    stored.set('index.json', []);
-    putFile('index.json', {
-      'id-a': { sourceModified: MODIFIED + 1, title: '2026-01-01 A', tags: ['技術'] },
-    });
-    expect(Code.readValidListPayload_()).toBeNull();
-  });
-
-  it('rejects a missing or misshapen stored payload', () => {
-    putFile('index.json', INDEX);
-    expect(Code.readValidListPayload_()).toBeNull();
-
-    putFile('list-payload.json', { stamp: 'x', payload: { ids: 'not-an-array' } });
-    expect(Code.readValidListPayload_()).toBeNull();
-  });
-
-  it('serves the persisted payload from doGet without assembling', () => {
-    putFile('index.json', INDEX);
-    putFile('list-payload.json', { stamp: Code.listPayloadStamp_(INDEX), payload: PAYLOAD });
-
-    // No snapshot exists, so assembly could never produce the
-    // article body below; equality proves the persisted path.
-    expect(callList()).toEqual(PAYLOAD);
-  });
-
-  it('recovers a malformed cached article from Drive without reloading its valid neighbor', () => {
-    const neighbor = { id: 'id-b', title: '2026-01-02 B', markdown: 'Cached MD', tags: [] };
-    putFile('index.json', {
-      ...INDEX,
-      'id-b': { sourceModified: MODIFIED, title: neighbor.title, tags: [] },
-    });
-    putFile('id-a.json', { ...ARTICLE, sourceModified: MODIFIED });
-    mockCache.getAll.mockReturnValue({ 'id-a': '{not json', 'id-b': JSON.stringify(neighbor) });
-
-    expect(callList()).toEqual({
-      ids: ['id-b', 'id-a'],
-      titles: { 'id-b': neighbor.title, 'id-a': ARTICLE.title },
-      article_cache: [neighbor, ARTICLE],
-      tags: { 'id-b': [], 'id-a': ARTICLE.tags },
-    });
-    expect(cacheFolder.getFilesByName).toHaveBeenCalledWith('id-a.json');
-    expect(cacheFolder.getFilesByName).not.toHaveBeenCalledWith('id-b.json');
-    expect(mockDocumentApp.openById).not.toHaveBeenCalled();
-  });
-
-  it('assembles on a miss, stores the payload, then serves the stored copy', () => {
-    putFile('index.json', INDEX);
-    putFile('id-a.json', { ...ARTICLE, sourceModified: MODIFIED });
-
-    expect(callList()).toEqual(PAYLOAD);
-    expect(stored.has('list-payload.json')).toBe(true);
-
-    // The snapshot disappears: assembly would now return an
-    // empty article_cache, but the stored payload still serves.
-    stored.set('id-a.json', []);
-    expect(callList()).toEqual(PAYLOAD);
   });
 
 });
