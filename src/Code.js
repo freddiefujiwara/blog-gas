@@ -253,6 +253,7 @@ export const preCacheAll = () => {
   };
 
   let reconvertedCount = 0;
+  const reconvertedIds = [];
   let slowestConversion = null;
   let position = 0;
   for (const id of orderedIds) {
@@ -316,6 +317,7 @@ export const preCacheAll = () => {
       if (previous) spliceTranslations_(id, previous, article);
       ensureLangSnapshots_(id, article, articlePosition);
       reconvertedCount += 1;
+      reconvertedIds.push(id);
       const conversionMs = Date.now() - conversionStart;
       if (!slowestConversion || conversionMs > slowestConversion.ms) {
         slowestConversion = { title, ms: conversionMs };
@@ -422,7 +424,7 @@ export const preCacheAll = () => {
   // published since the previous run. Fully best-effort: a failure
   // here is logged and never fails the cache refresh itself.
   try {
-    dispatchOgpGenerationForNewArticles_(allIds);
+    dispatchOgpGenerationForNewArticles_(allIds, reconvertedIds.filter((id) => !config.pinnedIds.includes(id)));
   } catch (e) {
     console.error(`OGP dispatch check failed: ${e.message}`);
   }
@@ -1786,7 +1788,7 @@ export const writeOgpDispatchRecord_ = (ids) => {
   }
 };
 
-export const dispatchOgpGenerationForNewArticles_ = (currentIds) => {
+export const dispatchOgpGenerationForNewArticles_ = (currentIds, updatedIds = []) => {
   const record = readOgpDispatchRecord_();
   const knownIds = record && Array.isArray(record.ids) ? record.ids : null;
   if (knownIds === null) {
@@ -1798,10 +1800,15 @@ export const dispatchOgpGenerationForNewArticles_ = (currentIds) => {
   const known = new Set(knownIds);
   const newIds = currentIds.filter((id) => !known.has(id));
   writeOgpDispatchRecord_(currentIds);
-  if (!newIds.length) return;
+  // Updated articles ride the same dispatch: their shells embed
+  // the body, so a reconversion means the static page is stale
+  // until regenerated. Pinned machine-regenerated articles are
+  // filtered out by the caller.
+  const changedIds = [...new Set([...newIds, ...updatedIds])];
+  if (!changedIds.length) return;
   const token = scriptProperty_('GITHUB_DISPATCH_TOKEN');
   if (!token) {
-    console.log(`OGP dispatch skipped (GITHUB_DISPATCH_TOKEN unset): ${newIds.length} new article(s)`);
+    console.log(`OGP dispatch skipped (GITHUB_DISPATCH_TOKEN unset): ${changedIds.length} changed article(s)`);
     return;
   }
   const res = UrlFetchApp.fetch(OGP_DISPATCH_URL, {
@@ -1814,7 +1821,7 @@ export const dispatchOgpGenerationForNewArticles_ = (currentIds) => {
     payload: JSON.stringify({ ref: 'main' }),
     muteHttpExceptions: true,
   });
-  console.log(`OGP generation dispatched for ${newIds.length} new article(s): HTTP ${res.getResponseCode()}`);
+  console.log(`OGP generation dispatched for ${changedIds.length} changed article(s): HTTP ${res.getResponseCode()}`);
 };
 
 /** -----------------------------
