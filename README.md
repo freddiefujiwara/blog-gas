@@ -223,3 +223,16 @@ are copied into this snapshot (up to 8 MiB in total), not exported as public
 files. Expired files are collected during subsequent sharing operations.
 This feature does not change the permissions on any images exported by the
 ordinary article converter.
+
+## In-article link-card OGP cache
+
+Successful OGP lookups are stored as metadata in the article folder's
+`article-cache/link-card-ogp/entries.json`. CacheService still serves hot
+lookups for up to six hours. After seven days, the next article conversion
+that needs a URL attempts another lookup. If it fails, the resolver keeps
+using the last successful data and briefly holds off on retries (10 minutes).
+A first lookup that fails is never saved to Drive.
+
+This cache saves image URLs, not image files. It does not check whether an
+image URL has broken, rewrite existing article snapshots, or change the
+separate Rakuten ROOM card resolver.
