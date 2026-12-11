@@ -127,6 +127,11 @@ export const preCacheAll = (forceDispatch = false) => {
   // not counted.
   const perRunLimit = Number.parseInt(scriptProperty_('TRANSLATE_PER_RUN_LIMIT'), 10);
   let translatedThisRun = 0;
+  // Stale/missing languages skipped without an attempt, counted
+  // so the run can log one summary line instead of stopping
+  // silently (2026-12-11: a whole day of silent skips).
+  let quotaSkips = 0;
+  let cooldownSkips = 0;
 
   // Freshness is decided from the snapshot index (one small file)
   // instead of downloading every snapshot just to compare stamps:
@@ -171,14 +176,13 @@ export const preCacheAll = (forceDispatch = false) => {
   // entirely.
   const ensureLangSnapshots_ = (id, article, position) => {
     if (!article) return;
-    if (quotaExhausted) return;
     if (backfillIds && !backfillIds.has(id)) return;
     let counted = false;
     const langs = position % 2 === 0 ? ARTICLE_LANGS : [...ARTICLE_LANGS].reverse();
     for (const lang of langs) {
-      if (quotaExhausted) return;
       if (langEntryFresh_(lang, id)) continue;
-      if (translateCoolingDown_(id, lang)) continue;
+      if (quotaExhausted) { quotaSkips += 1; continue; }
+      if (translateCoolingDown_(id, lang)) { cooldownSkips += 1; continue; }
       if (!targetSet.has(id) && Date.now() > snapshotDeadline) continue;
       if (!counted) {
         if (perRunLimit > 0 && translatedThisRun >= perRunLimit) return;
@@ -338,6 +342,9 @@ export const preCacheAll = (forceDispatch = false) => {
   }
 
   stageLog(`articles (${orderedIds.length} checked, ${reconvertedCount} reconverted${slowestConversion ? `, slowest: ${slowestConversion.title} ${slowestConversion.ms} ms` : ''})`);
+  if (quotaSkips || cooldownSkips) {
+    console.log(`Translation skipped: quota guard ${quotaSkips}, cooldown ${cooldownSkips} (article-languages)`);
+  }
 
   // Drop index entries for articles that left the folder, then
   // persist the index if anything in this run changed it.
@@ -1454,12 +1461,15 @@ export const splitMarkdownSegments_ = (markdown) => {
 /**
  * Translate a markdown document from Japanese to `target` (a
  * LanguageApp target code). Prose fragments are batched into
- * LanguageApp calls of at most TRANSLATE_CHUNK_CHARS (fragments
- * travel newline-joined and are split back; a batch whose line
- * count does not survive the round trip is retried with numbered
- * boundaries, then fragment by fragment if necessary. Extra calls
- * share TRANSLATE_RETRY_BUDGET per article. Throws on
- * any translation failure — callers keep
+ * LanguageApp calls of at most TRANSLATE_CHUNK_CHARS, joined by
+ * numbered private-use delimiters and split back on them; only a
+ * batch whose delimiters do not survive the round trip falls
+ * back to fragment-by-fragment calls, which share
+ * TRANSLATE_RETRY_BUDGET per article. (The delimiters used to be
+ * the retry path behind a newline join, but the provider
+ * collapses newlines so often that ordinary articles exhausted
+ * the retry budget on 2026-12-11 and discarded all progress.)
+ * Throws on any translation failure — callers keep
  * the previous snapshot in that case. An optional deadline
  * (epoch ms) aborts the translation between batches the same
  * way, so a batch caller stays inside its time budget.
@@ -1484,53 +1494,33 @@ export const translateMarkdown_ = (markdown, target, deadline) => {
     return translateCall_(text, target);
   };
 
-  // The provider can collapse newlines while keeping the actual prose.
-  // A second attempt uses number-checked delimiters: only accept the
-  // response when every boundary comes back intact and in order.
-  const recover = (indices) => {
-    const chunks = [];
-    let chunk = [];
-    let size = 0;
-    for (const k of indices) {
-      const markerSize = chunk.length ? String(chunk.length).length + 2 : 0;
-      if (chunk.length && size + markerSize + units[k].text.length > TRANSLATE_CHUNK_CHARS) {
-        chunks.push(chunk);
-        chunk = [];
-        size = 0;
-      }
-      size += (chunk.length ? String(chunk.length).length + 2 : 0) + units[k].text.length;
-      chunk.push(k);
-    }
-    if (chunk.length) chunks.push(chunk);
-    for (const group of chunks) {
-      if (group.length > 1 && group.every(k => !/[\uE000\uE001]/u.test(units[k].text))) {
-        const marked = group.map((k, j) => (j ? `\uE000${j}\uE001` : '') + units[k].text).join('');
-        const response = call(marked, true);
-        const parts = response.split(/\uE000(\d+)\uE001/u);
-        const intact = parts.length === group.length * 2 - 1
-          && parts.every((part, j) => (j % 2
-            ? part === String((j + 1) / 2)
-            : Boolean(part.trim()) && !/[\uE000\uE001]/u.test(part)));
-        if (intact) {
-          group.forEach((k, j) => { results[k] = parts[j * 2]; });
-          continue;
-        }
-      }
-      group.forEach(k => { results[k] = call(units[k].text, true); });
-    }
-  };
-
+  // Number-checked delimiters are the primary batch format: only
+  // accept the response when every boundary comes back intact
+  // and in order. When they do not survive (or a fragment already
+  // contains the delimiter characters), fall back to one call
+  // per fragment, charged against the retry budget.
   const flush = () => {
     if (!batch.length) return;
-    const joined = batch.map((k) => units[k].text).join('\n');
-    const lines = call(joined).split('\n');
-    if (lines.length === batch.length && lines.every(line => line.trim())) {
-      batch.forEach((k, j) => { results[k] = lines[j]; });
-    } else {
-      recover(batch);
-    }
+    const group = batch;
     batch = [];
     batchLen = 0;
+    if (group.length === 1) {
+      results[group[0]] = call(units[group[0]].text);
+      return;
+    }
+    if (group.every(k => !/[\uE000\uE001]/u.test(units[k].text))) {
+      const marked = group.map((k, j) => (j ? `\uE000${j}\uE001` : '') + units[k].text).join('');
+      const parts = call(marked).split(/\uE000(\d+)\uE001/u);
+      const intact = parts.length === group.length * 2 - 1
+        && parts.every((part, j) => (j % 2
+          ? part === String((j + 1) / 2)
+          : Boolean(part.trim()) && !/[\uE000\uE001]/u.test(part)));
+      if (intact) {
+        group.forEach((k, j) => { results[k] = parts[j * 2]; });
+        return;
+      }
+    }
+    group.forEach(k => { results[k] = call(units[k].text, true); });
   };
   units.forEach((u, k) => {
     // Fragments without letters (numbers, punctuation) need no
@@ -1539,7 +1529,7 @@ export const translateMarkdown_ = (markdown, target, deadline) => {
       results[k] = u.text;
       return;
     }
-    const need = u.text.length + (batch.length ? 1 : 0);
+    const need = u.text.length + (batch.length ? String(batch.length).length + 2 : 0);
     if (batch.length && batchLen + need > TRANSLATE_CHUNK_CHARS) flush();
     batch.push(k);
     batchLen += need;
