@@ -33,15 +33,16 @@ describe.skipIf(!existsSync(ORACLE_BIN))('targeted cases vs Lean oracle', () => 
     return expected;
   };
 
-  it('batch quirk: units of 3000 / 1500 / 2499 land in three calls', async () => {
+  it('batch quirk: units of 3000 / 1500 / 2497 land in three calls', async () => {
     const md = [
-      'あ'.repeat(3000), '[[目次]]', 'あ'.repeat(1500), '[[目次]]', 'あ'.repeat(2499),
+      'あ'.repeat(3000), '[[目次]]', 'あ'.repeat(1500), '[[目次]]', 'あ'.repeat(2497),
     ].join('\n\n');
     const expected = await check(md);
-    // With an exact length accounting, units 1500 and 2499 would
-    // share a batch (1500 + 1 + 2499 = 4000, not over). The real
-    // implementation's post-flush counter keeps the flushed
-    // unit's +1, so they do not — and the oracle must agree.
+    // With an exact length accounting, units 1500 and 2497 would
+    // share a batch (1500 + 3 for the numbered delimiter + 2497 =
+    // 4000, not over). The real implementation's post-flush
+    // counter keeps the flushed unit's delimiter allowance, so
+    // they do not — and the oracle must agree.
     expect(expected.calls).toHaveLength(3);
   }, 60000);
 

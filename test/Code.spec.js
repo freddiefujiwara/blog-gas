@@ -3058,7 +3058,10 @@ describe('Code.js', () => {
     });
     // A deterministic stand-in translator: wraps each line in a
     // target-language tag, like the translation suites above.
-    const tagTranslate = (text, source, target) => text.split('\n').map((line) => (line ? `[${target}]${line}` : line)).join('\n');
+    const tagTranslate = (text, source, target) => text
+      .split(/(\uE000\d+\uE001)/u)
+      .map((part) => (/^\uE000\d+\uE001$/u.test(part) || !part ? part : `[${target}]${part}`))
+      .join('');
     // Articles are processed newest first (title order), so
     // doc-new is always the first one a run reaches.
     const seedTwoArticles = () => {
@@ -3119,6 +3122,25 @@ describe('Code.js', () => {
       expect(mockLanguageApp.translate).not.toHaveBeenCalled();
       expect(stored.has('doc-new.en.json')).toBe(false);
       expect(stored.has('doc-old.en.json')).toBe(false);
+      // The skip is visible: one summary line for the whole run.
+      expect(console.log).toHaveBeenCalledWith(
+        'Translation skipped: quota guard 4, cooldown 0 (article-languages)');
+    });
+
+    it('preCacheAll logs one summary line for cooldown skips', () => {
+      const now = Date.now();
+      TEST_CONFIG.TRANSLATE_FAIL_COOLDOWN = JSON.stringify({
+        'doc-new:en': now, 'doc-new:zh': now, 'doc-old:en': now, 'doc-old:zh': now,
+      });
+      try {
+        seedTwoArticles();
+        Code.preCacheAll();
+        expect(mockLanguageApp.translate).not.toHaveBeenCalled();
+        expect(console.log).toHaveBeenCalledWith(
+          'Translation skipped: quota guard 0, cooldown 4 (article-languages)');
+      } finally {
+        delete TEST_CONFIG.TRANSLATE_FAIL_COOLDOWN;
+      }
     });
 
     it('preCacheAll stops translating further articles once the quota error trips', () => {
@@ -3863,7 +3885,10 @@ describe('Music markers', () => {
     // A deterministic stand-in translator: wraps each line in a
     // target-language tag, so tests can see exactly which text
     // reached LanguageApp and where it landed.
-    const tagTranslate = (text, source, target) => text.split('\n').map((line) => (line ? `[${target}]${line}` : line)).join('\n');
+    const tagTranslate = (text, source, target) => text
+      .split(/(\uE000\d+\uE001)/u)
+      .map((part) => (/^\uE000\d+\uE001$/u.test(part) || !part ? part : `[${target}]${part}`))
+      .join('');
 
     beforeEach(() => {
       stored.clear();
@@ -3995,6 +4020,24 @@ describe('Music markers', () => {
         for (const [input] of mockLanguageApp.translate.mock.calls) {
           expect(input.length).toBeLessThanOrEqual(Code.TRANSLATE_CHUNK_CHARS);
           expect(input).not.toContain('echo');
+        }
+      });
+
+      it('uses numbered delimiters first, so collapsed newlines cost no retries', () => {
+        // The provider collapses every newline but preserves the
+        // private-use delimiters: a many-fragment article must
+        // translate in a few batched calls, far beyond the retry
+        // budget that the old newline-first order exhausted.
+        mockLanguageApp.translate.mockImplementation((text) => text
+          .replace(/\n/g, ' ')
+          .replace(/本文(\d+)。/g, 'Paragraph $1.'));
+        const lines = Array.from({ length: 120 }, (_, i) => `本文${i + 1}。` + '語'.repeat(58));
+        const out = Code.translateMarkdown_(lines.join('\n\n'), 'en');
+        for (let i = 1; i <= 120; i++) expect(out).toContain(`Paragraph ${i}.`);
+        expect(out).not.toMatch(/[\uE000\uE001]/u);
+        expect(mockLanguageApp.translate.mock.calls.length).toBeLessThan(10);
+        for (const [input] of mockLanguageApp.translate.mock.calls) {
+          expect(input.length).toBeLessThanOrEqual(Code.TRANSLATE_CHUNK_CHARS);
         }
       });
 
