@@ -52,10 +52,14 @@ Without a built oracle binary the suites skip, so the default
 
 ## A quirk the specification pins down
 
-After a batch flush, the running batch length starts from the
-flushed unit's `need`, which included the +1 newline allowance.
-Post-flush batches therefore effectively budget 3999 chars: units
-of 3000 / 1500 / 2499 chars take three LanguageApp calls, not the
-two an exact accounting would suggest (1500 + 1 + 2499 = 4000).
+Fragments in a batch travel joined by numbered private-use
+delimiters (U+E000 `j` U+E001 before fragment `j`), charged
+against the 4000-char budget. After a batch flush, the running
+batch length starts from the flushed unit's `need`, which
+included its delimiter allowance for the previous batch.
+Post-flush batches therefore effectively budget a few chars
+under 4000: units of 3000 / 1500 / 2497 chars take three
+LanguageApp calls, not the two an exact accounting would suggest
+(1500 + 3 + 2497 = 4000).
 This is the implementation's actual behavior, fixed here as a
 `#guard` and a targeted differential case.

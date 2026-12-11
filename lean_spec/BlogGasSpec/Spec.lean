@@ -391,33 +391,59 @@ def isLetterC (c : Char) : Bool :=
 
 def hasLetter (s : List Char) : Bool := s.any isLetterC
 
+/-- Length of the numbered private-use delimiter that precedes
+    the fragment at batch index `j ≥ 1`: U+E000, the decimal
+    digits of `j`, U+E001. -/
+def markerLen (j : Nat) : Nat := (toString j).length + 2
+
 /-- The batching loop of `translateMarkdown_`, over the
-    letter-bearing units in order. Note the faithful quirk: when
-    a batch is flushed, the new batch's length counter starts at
-    the flushed unit's `need` — which was computed with the
-    newline +1 for the previous batch — so post-flush batches
-    effectively budget 3999, not 4000. -/
+    letter-bearing units in order. Fragments after the first are
+    charged their delimiter's length. Note the faithful quirk:
+    when a batch is flushed, the new batch's length counter
+    starts at the flushed unit's `need` — which was computed
+    with the delimiter allowance for the previous batch — so
+    post-flush batches effectively budget a few chars under
+    4000. -/
 def batchGo : List (List Char) → List (List Char) → Nat →
     List (List (List Char)) → List (List (List Char))
   | [], batch, _, acc => (if batch.isEmpty then acc else batch :: acc).reverse
   | u :: rest, batch, len, acc =>
-    let need := u.length + (if batch.isEmpty then 0 else 1)
+    let need := u.length +
+      (if batch.isEmpty then 0 else markerLen batch.length)
     if !batch.isEmpty && len + need > 4000 then
       batchGo rest [u] need (batch :: acc)
     else
       batchGo rest (batch ++ [u]) (len + need) acc
 
+/-- One batch as the LanguageApp call string(s) it becomes: a
+    lone fragment travels plain; several fragments travel joined
+    by numbered private-use delimiters (U+E000 `j` U+E001 before
+    fragment `j`), unless a fragment already contains a
+    delimiter character, in which case each fragment is its own
+    call. This is the first-attempt format; the fragment-by-
+    fragment retry after a delimiter-losing response depends on
+    LanguageApp's answer and is out of the oracle's scope. -/
+def renderBatch (batch : List (List Char)) : List String :=
+  let hasMarkerChar := batch.any (fun u => u.any
+    (fun c => c == Char.ofNat 0xE000 || c == Char.ofNat 0xE001))
+  if batch.length > 1 && hasMarkerChar then
+    batch.map List.asString
+  else
+    [String.join (batch.mapIdx (fun j u =>
+      if j == 0 then List.asString u
+      else String.singleton (Char.ofNat 0xE000) ++ toString j ++
+        String.singleton (Char.ofNat 0xE001) ++ List.asString u))]
+
 /-- The exact strings that would be passed to LanguageApp, in
     order, for this document: prose segments split at 4000,
-    letterless fragments skipped, the rest batched newline-joined
-    under the 4000 budget. -/
+    letterless fragments skipped, the rest batched under the
+    4000 budget and joined by numbered delimiters. -/
 def planCalls (md : List Char) : List String :=
   let units := (splitSegments md).filterMap
     (fun seg => if seg.2 then some seg.1 else none)
     |>.flatMap (splitLongText 4000)
   let letterUnits := units.filter hasLetter
-  (batchGo letterUnits [] 0 []).map
-    (fun batch => String.intercalate "\n" (batch.map List.asString))
+  (batchGo letterUnits [] 0 []).flatMap renderBatch
 
 /-! ## String-level boundary used by the oracle -/
 

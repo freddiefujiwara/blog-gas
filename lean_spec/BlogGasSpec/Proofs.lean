@@ -189,11 +189,18 @@ theorem splitLong_bound (limit : Nat) (hlim : 1 ≤ limit) (text : List Char) :
   [("前。", true), ("\n\n", false), ("```\nコード\n本文も含む", false)]
 
 -- The batching quirk: after a flush the length counter keeps the
--- flushed unit's +1, so [3000, 1500, 2499] lands in three batches
--- where an exact accounting would give two.
+-- flushed unit's delimiter allowance, so [3000, 1500, 2497] lands
+-- in three batches where an exact accounting (1500 + 3 + 2497 =
+-- 4000, not over) would give two.
 #guard (batchGo
     [List.replicate 3000 'あ', List.replicate 1500 'あ',
-     List.replicate 2499 'あ'] [] 0 []).length == 3
+     List.replicate 2497 'あ'] [] 0 []).length == 3
+
+-- A multi-fragment batch travels joined by numbered private-use
+-- delimiters; the first fragment has no delimiter.
+#guard renderBatch ["店".toList, "場所".toList] ==
+  ["店" ++ String.singleton (Char.ofNat 0xE000) ++ "1" ++
+    String.singleton (Char.ofNat 0xE001) ++ "場所"]
 
 -- splitLongText cuts at the last sentence boundary inside the
 -- window when it is at or beyond 30% of the limit.
