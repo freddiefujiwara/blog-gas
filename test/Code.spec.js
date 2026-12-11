@@ -1958,7 +1958,7 @@ describe('Code.js', () => {
       it('stops fetching once the time budget is spent and failure-caches the rest', () => {
         const urls = Array.from({ length: Code.OG_FETCH_BATCH_SIZE + 5 }, (_, i) => `https://example.com/item-${i}`);
         const nowSpy = vi.spyOn(Date, 'now');
-        nowSpy.mockReturnValueOnce(1000);
+        nowSpy.mockReturnValueOnce(1000).mockReturnValueOnce(1000);
         nowSpy.mockReturnValue(1000 + Code.OG_RESOLVE_BUDGET_MS + 1);
         try {
           const result = Code.resolveOgData_(urls);

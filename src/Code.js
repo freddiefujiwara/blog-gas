@@ -2622,12 +2622,15 @@ export const inlineImageToMarkdown_ = (image, grayout = false) => {
 
 /** -----------------------------
  *  Link cards: a paragraph that is only a link becomes an OGP card.
- *  OG data is referenced by URL (never copied to Drive), cached for
- *  6 hours, and fetched in parallel. Any failure falls back to a
- *  plain link, so card conversion can never break an article.
+ *  CacheService is the hot layer. Drive keeps the last usable
+ *  metadata for each URL; image files are not copied. A failed
+ *  refresh reuses that metadata, or falls back to a plain link.
  *  ----------------------------- */
 export const OG_CACHE_TTL = 21600; // 6 hours: the CacheService maximum
 export const OG_FAILURE_CACHE_TTL = 600;
+export const OG_DRIVE_CACHE_FOLDER_NAME = 'link-card-ogp';
+export const OG_DRIVE_CACHE_FILE_NAME = 'entries.json';
+export const OG_DRIVE_FRESH_MS = 7 * 24 * 60 * 60 * 1000;
 export const OG_DESCRIPTION_LIMIT = 140;
 export const OG_SCAN_LIMIT = 200000;
 export const OG_FETCH_BATCH_SIZE = 20;
@@ -2813,26 +2816,108 @@ export const decodeBody_ = (blob, headerCharset) => {
   }
 };
 
+// Keep this JSON out of article-cache's top-level snapshot scan and prune.
+const getDriveOgCacheFolder_ = (create = false) => {
+  const parent = getArticleCacheFolder_();
+  const folders = parent.getFoldersByName(OG_DRIVE_CACHE_FOLDER_NAME);
+  if (folders.hasNext()) return folders.next();
+  return create ? parent.createFolder(OG_DRIVE_CACHE_FOLDER_NAME) : null;
+};
+
+const parseDriveOgCache_ = (file) => {
+  const entries = JSON.parse(file.getBlob().getDataAsString('UTF-8'));
+  if (!entries || typeof entries !== 'object' || Array.isArray(entries)) throw new Error('Invalid OGP cache JSON');
+  return entries;
+};
+
+const readDriveOgCache_ = () => {
+  try {
+    const folder = getDriveOgCacheFolder_();
+    if (!folder) return {};
+    const files = folder.getFilesByName(OG_DRIVE_CACHE_FILE_NAME);
+    return files.hasNext() ? parseDriveOgCache_(files.next()) : {};
+  } catch (e) {
+    log_(`Link-card OGP cache read failed: ${e.message}`);
+    return {};
+  }
+};
+
+// Merge under a short lock so concurrent conversions do not lose each
+// other's URLs. Network fetches stay outside the lock.
+const storeDriveOgCache_ = (updates) => {
+  if (!Object.keys(updates).length) return;
+  try {
+    const lock = LockService.getScriptLock();
+    if (!lock.tryLock(1000)) return;
+    try {
+      const folder = getDriveOgCacheFolder_(true);
+      const files = folder.getFilesByName(OG_DRIVE_CACHE_FILE_NAME);
+      const file = files.hasNext() ? files.next() : null;
+      // Do not replace the whole cache if an existing file cannot be read.
+      const latest = file ? parseDriveOgCache_(file) : {};
+      Object.keys(updates).forEach((key) => {
+        if (!(latest[key] && latest[key].fetchedAt > updates[key].fetchedAt)) latest[key] = updates[key];
+      });
+      const payload = JSON.stringify(latest);
+      if (file) file.setContent(payload);
+      else folder.createFile(OG_DRIVE_CACHE_FILE_NAME, payload, MimeType.PLAIN_TEXT);
+    } finally {
+      lock.releaseLock();
+    }
+  } catch (e) {
+    log_(`Link-card OGP cache write failed: ${e.message}`);
+  }
+};
+
+const hasOgData_ = (data) => data && (data.title || data.image);
+
 export const resolveOgData_ = (urls) => {
   const result = {};
   try {
     if (!urls.length) return result;
     const cache = CacheService.getScriptCache();
-    const putOgCache_ = (url, data) => {
-      try { cache.put(ogCacheKey_(url), JSON.stringify(data), OG_CACHE_TTL); } catch (e) { /* ignore */ }
+    // Reuse the hot-key generation so a card format change invalidates
+    // that URL's old Drive entry too.
+    const keyByUrl = new Map(urls.map((url) => [url, ogCacheKey_(url)]));
+    const putOgCache_ = (url, data, ttl = OG_CACHE_TTL) => {
+      try { cache.put(keyByUrl.get(url), JSON.stringify(data), ttl); } catch (e) { /* ignore */ }
     };
-    const keys = urls.map(ogCacheKey_);
-    const cached = cache.getAll(keys) || {};
-    const misses = [];
-    urls.forEach((url, idx) => {
-      const raw = cached[keys[idx]];
+    let cached = {};
+    try { cached = cache.getAll([...keyByUrl.values()]) || {}; } catch (e) { /* fall through to Drive */ }
+    const coldUrls = [];
+    const failed = new Set();
+    keyByUrl.forEach((key, url) => {
+      const raw = cached[key];
       if (raw) {
         try {
-          result[url] = JSON.parse(raw);
-          return;
-        } catch (e) { /* fall through and refetch */ }
+          const data = JSON.parse(raw);
+          if (hasOgData_(data)) {
+            result[url] = data;
+            return;
+          }
+          if (data && typeof data === 'object' && !Array.isArray(data) && Object.keys(data).length === 0) failed.add(url);
+        } catch (e) { /* fall through to Drive */ }
       }
-      misses.push(url);
+      coldUrls.push(url);
+    });
+    if (!coldUrls.length) return result;
+
+    // Read Drive only if there is no usable hot entry. Seed a fresh entry
+    // for at most its time left, and use stale data while retrying or during
+    // the short negative-cache window. Never rewrite a failed refresh to Drive.
+    const persisted = readDriveOgCache_();
+    const now = Date.now();
+    const misses = coldUrls.filter((url) => {
+      const entry = persisted[keyByUrl.get(url)];
+      if (entry && entry.url === url && Number.isFinite(entry.fetchedAt) && entry.fetchedAt <= now && hasOgData_(entry.data)) {
+        const freshFor = Math.floor((entry.fetchedAt + OG_DRIVE_FRESH_MS - now) / 1000);
+        result[url] = entry.data;
+        if (freshFor > 0) {
+          putOgCache_(url, entry.data, Math.min(OG_CACHE_TTL, freshFor));
+          return false;
+        }
+      }
+      return !failed.has(url);
     });
     if (!misses.length) return result;
 
@@ -2855,9 +2940,8 @@ export const resolveOgData_ = (urls) => {
     if (apiData) {
       misses.forEach((url) => {
         const d = apiData[url];
-        if (d && (d.title || d.image)) {
+        if (hasOgData_(d)) {
           result[url] = { title: d.title || '', image: d.image || '', description: d.description || '' };
-          putOgCache_(url, result[url]);
           unresolved.delete(url);
         }
         // The API answered but has no data for this URL: do not refetch
@@ -2877,9 +2961,8 @@ export const resolveOgData_ = (urls) => {
     // pre-cache trigger keep warming the per-URL cache.
     const deadline = Date.now() + OG_RESOLVE_BUDGET_MS;
     const storeResult_ = (url, data) => {
-      if (data && (data.title || data.image)) {
+      if (hasOgData_(data)) {
         result[url] = data;
-        putOgCache_(url, data);
         unresolved.delete(url);
       }
       // No usable OG data (or the fetch failed / was skipped): the URL
@@ -2942,14 +3025,30 @@ export const resolveOgData_ = (urls) => {
     // OGP API, e.g. tabelog). Asynchronous by design: results the ze
     // batch already fetched are imported from its published cache
     // JSON, and URLs it has not fetched yet are only *requested* —
-    // this conversion keeps the plain link, a later one gets the
-    // card. Whatever is still unresolved is failure-cached briefly,
+    // this conversion keeps the stale card or plain link. Whatever
+    // is still unresolved is failure-cached briefly,
     // so repeated conversions do not re-request right away.
-    const stillUnresolved = resolveOgViaZe_(
-      misses.filter((url) => unresolved.has(url)), result, cache);
-    stillUnresolved.forEach((url) => {
-      try { cache.put(ogCacheKey_(url), JSON.stringify({}), OG_FAILURE_CACHE_TTL); } catch (e) { /* ignore */ }
+    let stillUnresolved = misses.filter((url) => unresolved.has(url));
+    try {
+      stillUnresolved = resolveOgViaZe_(stillUnresolved, result, cache);
+    } catch (e) {
+      log_(`OG ze resolution failed: ${e.message}`);
+    }
+    const failures = new Set(stillUnresolved);
+    const updates = {};
+    // Use lookup start time so a slow earlier refresh cannot overwrite a
+    // newer concurrent one. The cache TTL is only six hours either way.
+    const fetchedAt = now;
+    misses.forEach((url) => {
+      if (failures.has(url)) {
+        putOgCache_(url, {}, OG_FAILURE_CACHE_TTL);
+        return;
+      }
+      const data = result[url];
+      putOgCache_(url, data);
+      updates[keyByUrl.get(url)] = { url, fetchedAt, data };
     });
+    storeDriveOgCache_(updates);
     return result;
   } catch (e) {
     log_(`OG resolve failed: ${e.message}`);
