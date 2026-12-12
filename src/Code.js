@@ -1476,16 +1476,20 @@ export const splitMarkdownSegments_ = (markdown) => {
  *  ----------------------------- */
 export const segmentCacheFileName_ = (docId, lang) => `${docId}.${lang}.segments.json`;
 
-// FNV-1a 64-bit over UTF-16 code units, plus the length: a
-// compact, stable key for one prose fragment.
+// Two independent 32-bit FNV-1a hashes over UTF-16 code units,
+// plus the length: a compact, stable key for one prose fragment.
+// (BigInt literals are a ParseError in Apps Script, so no 64-bit.)
 export const fragmentKey_ = (text) => {
   const s = String(text);
-  let hash = 0xcbf29ce484222325n;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b1;
   for (let i = 0; i < s.length; i += 1) {
-    hash ^= BigInt(s.charCodeAt(i));
-    hash = (hash * 0x100000001b3n) & 0xffffffffffffffffn;
+    const c = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
   }
-  return `${hash.toString(16)}:${s.length}`;
+  const hex = (h) => (h >>> 0).toString(16).padStart(8, '0');
+  return `${hex(h1)}${hex(h2)}:${s.length}`;
 };
 
 export const readSegmentCache_ = (docId, lang) => {
