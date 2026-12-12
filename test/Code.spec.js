@@ -151,6 +151,52 @@ describe('Code.js', () => {
       expect(logged.some((line) => /^preCacheAll finished: \d+ ms$/.test(line))).toBe(true);
     });
 
+    it('defers remaining articles to the next run past the overall deadline', () => {
+      const mockFiles = [0, 1, 2].map((i) => ({
+        getId: () => `id${i}`,
+        getName: () => `2026-01-0${3 - i} Doc ${i}`,
+        getLastUpdated: () => new Date(1000 + i),
+      }));
+      let index = 0;
+      const mockFolder = {
+        getFilesByType: vi.fn().mockReturnValue({
+          hasNext: () => index < mockFiles.length,
+          next: () => mockFiles[index++],
+        }),
+      };
+      mockDriveApp.getFolderById.mockReturnValue(mockFolder);
+      // The first conversion consumes the whole overall deadline
+      // (and the tail reserve); the other two articles must not
+      // even start, and cleanup/tags defer as well.
+      let now = 1000000;
+      const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+      mockDocumentApp.openById.mockImplementation((id) => {
+        now += Code.PRE_CACHE_DEADLINE_MS + 40000;
+        return {
+          getName: () => `Doc ${id}`,
+          getBody: () => ({
+            getNumChildren: () => 1,
+            getChild: () => ({
+              getType: () => mockDocumentApp.ElementType.PARAGRAPH,
+              asParagraph: () => ({
+                getHeading: () => mockDocumentApp.ParagraphHeading.NORMAL,
+                getNumChildren: () => 0,
+              }),
+            }),
+          }),
+        };
+      });
+      try {
+        Code.preCacheAll();
+      } finally {
+        nowSpy.mockRestore();
+      }
+      expect(mockDocumentApp.openById).toHaveBeenCalledTimes(1);
+      const logged = global.console.log.mock.calls.map((args) => String(args[0]));
+      expect(logged.some((line) => line.startsWith('Deferred to next run (overall deadline): 2 article(s)'))).toBe(true);
+      expect(logged.some((line) => /^preCacheAll finished: \d+ ms$/.test(line))).toBe(true);
+    });
+
     it('should save the list and the first PRE_CACHE_LIMIT documents', () => {
       const mockFiles = [];
       for (let i = 0; i < Code.PRE_CACHE_LIMIT + 5; i++) {

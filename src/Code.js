@@ -26,6 +26,22 @@ export const RSS_CACHE_LIMIT = 50;
 // preCacheAll run; articles it cannot reach stay stale and are
 // picked up by the next run, so repeated runs converge.
 export const SNAPSHOT_BUDGET_MS = 240000;
+// Overall deadline for the article work of one preCacheAll run,
+// measured from the run start. Apps Script kills an execution at
+// 360 s; before this cap the stages could stack past it (the
+// snapshot budget plus a second budget window for hot-set
+// translation is 480 s on paper, and 2026-12-12 saw three
+// timeouts in 130 runs). Work that cannot start by the deadline
+// — conversion, translation, OG fetching — is deferred to the
+// next run instead, and the remaining ~60 s covers the tail
+// stages (cleanup, tags, dispatch) plus one in-flight call
+// overshooting its check.
+export const PRE_CACHE_DEADLINE_MS = 300000;
+// The current preCacheAll run's overall deadline (epoch ms), or
+// 0 outside a run. Conversion helpers reached from the run (OG
+// resolution) cap their own budgets at it; on-demand reads and
+// manual refreshes run with 0 and keep their previous behaviour.
+let preCacheRunDeadline_ = 0;
 export const IMAGE_FOLDER_NAME = 'images';
 
 /**
@@ -39,6 +55,15 @@ export const preCacheAll = (forceDispatch = false) => {
   // these lines behind, so the last one printed (and the totals)
   // show where the time went.
   const runStart = Date.now();
+  const runDeadline = runStart + PRE_CACHE_DEADLINE_MS;
+  // Tail stages (cleanup, tags) may use half the reserve; the
+  // rest covers the dispatch fetch and in-flight overshoot.
+  const tailDeadline = runDeadline + 30000;
+  preCacheRunDeadline_ = runDeadline;
+  // Work deferred because the overall deadline passed, counted
+  // for one summary line at the end of the article stage.
+  let deferredArticles = 0;
+  let deferredTranslations = 0;
   let stageStart = runStart;
   const stageLog = (label) => {
     const now = Date.now();
@@ -93,11 +118,13 @@ export const preCacheAll = (forceDispatch = false) => {
   }
   const targetSet = new Set(targetIds);
 
-  // Hot-set articles convert unconditionally (they are few); the
-  // remaining articles share the snapshot time budget, so one run
-  // stays well inside the execution limit.
+  // Hot-set articles convert first and are exempt from the
+  // snapshot budget (they are few); the remaining articles share
+  // that budget. Neither exemption crosses the overall run
+  // deadline: anything that cannot start by then is deferred to
+  // the next run, hot set included.
   const orderedIds = [...targetIds, ...allIds.filter((id) => !targetSet.has(id))];
-  const snapshotDeadline = Date.now() + SNAPSHOT_BUDGET_MS;
+  const snapshotDeadline = Math.min(Date.now() + SNAPSHOT_BUDGET_MS, runDeadline);
   const convertedTags = {};
 
   // A project can cap the translation backfill with the
@@ -181,6 +208,7 @@ export const preCacheAll = (forceDispatch = false) => {
     const langs = position % 2 === 0 ? ARTICLE_LANGS : [...ARTICLE_LANGS].reverse();
     for (const lang of langs) {
       if (langEntryFresh_(lang, id)) continue;
+      if (Date.now() > runDeadline) { deferredTranslations += 1; continue; }
       if (quotaExhausted) { quotaSkips += 1; continue; }
       if (translateCoolingDown_(id, lang)) { cooldownSkips += 1; continue; }
       if (!targetSet.has(id) && Date.now() > snapshotDeadline) continue;
@@ -191,9 +219,14 @@ export const preCacheAll = (forceDispatch = false) => {
       }
       // The translation itself stops at the deadline (hot-set
       // articles, which may start late, get one extra budget
-      // window): one huge article aborts and keeps its previous
-      // snapshot instead of consuming the whole run.
-      const deadline = snapshotDeadline + (targetSet.has(id) ? SNAPSHOT_BUDGET_MS : 0);
+      // window, capped at the overall run deadline): one huge
+      // article aborts and keeps its previous snapshot instead
+      // of consuming the whole run. Partial fragment progress
+      // is already saved per batch, so the next run resumes.
+      const deadline = Math.min(
+        snapshotDeadline + (targetSet.has(id) ? SNAPSHOT_BUDGET_MS : 0),
+        runDeadline,
+      );
       try {
         const translated = translateArticle_(article, lang, deadline);
         writeDriveArticleLangCache_(translated, lang);
@@ -265,6 +298,14 @@ export const preCacheAll = (forceDispatch = false) => {
   for (const id of orderedIds) {
     const articlePosition = position;
     position += 1;
+    if (Date.now() > runDeadline) {
+      // Overall deadline: defer every article not yet reached
+      // (freshness checks included) to the next run, so the
+      // tail stages still get their reserved time. Tags for
+      // the deferred ids carry over from the previous map.
+      deferredArticles += orderedIds.length - articlePosition;
+      break;
+    }
     try {
       const entry = snapshotIndex[id];
       const entryFresh = entry && modifiedById[id] != null
@@ -345,6 +386,9 @@ export const preCacheAll = (forceDispatch = false) => {
   if (quotaSkips || cooldownSkips) {
     console.log(`Translation skipped: quota guard ${quotaSkips}, cooldown ${cooldownSkips} (article-languages)`);
   }
+  if (deferredArticles || deferredTranslations) {
+    console.log(`Deferred to next run (overall deadline): ${deferredArticles} article(s), ${deferredTranslations} translation(s)`);
+  }
 
   // Drop index entries for articles that left the folder, then
   // persist the index if anything in this run changed it.
@@ -383,8 +427,12 @@ export const preCacheAll = (forceDispatch = false) => {
     if (changed) writeLangTitles_(lang, entries);
   }
 
-  pruneOrphanSnapshots_(allIds);
-  pruneOrphanImages_();
+  if (Date.now() > tailDeadline) {
+    console.log('Cleanup deferred to next run (overall deadline)');
+  } else {
+    pruneOrphanSnapshots_(allIds, tailDeadline);
+    pruneOrphanImages_(Date.now(), tailDeadline);
+  }
   stageLog('cleanup');
 
   // Warm the tags map (every article, not only the ones converted
@@ -400,11 +448,12 @@ export const preCacheAll = (forceDispatch = false) => {
   // converge to a fully resolved map instead of starving the
   // same tail every time.
   try {
+    if (Date.now() > tailDeadline) throw new Error('overall deadline');
     const previousTags = readDriveTagsMap_() || {};
     const restIds = allIds.filter((id) => !(id in convertedTags));
     const needsScan = (id) => !(Array.isArray(previousTags[id]) && previousTags[id].length);
     restIds.sort((a, b) => (needsScan(a) ? 0 : 1) - (needsScan(b) ? 0 : 1));
-    const { tags: restTags, complete, unresolved } = buildTagsMap_(restIds, cache, { scanDocs: true });
+    const { tags: restTags, complete, unresolved } = buildTagsMap_(restIds, cache, { scanDocs: true, deadline: tailDeadline });
     const unresolvedSet = new Set(unresolved);
     const tags = {};
     allIds.forEach((id) => {
@@ -425,7 +474,8 @@ export const preCacheAll = (forceDispatch = false) => {
       console.error('Tags map too large; not saved');
     }
   } catch (e) {
-    console.error(`Failed to save tags: ${e.message}`);
+    if (e.message === 'overall deadline') console.log('Tags deferred to next run (overall deadline)');
+    else console.error(`Failed to save tags: ${e.message}`);
   }
   stageLog('tags');
 
@@ -439,6 +489,7 @@ export const preCacheAll = (forceDispatch = false) => {
   }
   stageLog('ogp dispatch');
 
+  preCacheRunDeadline_ = 0;
   console.log(`preCacheAll finished: ${Date.now() - runStart} ms`);
 
 };
@@ -1007,7 +1058,7 @@ const convertAndStoreArticle_ = (id, title, cache) => {
  * not article snapshots and are always kept; translated
  * snapshots belong to their article.
  */
-export const pruneOrphanSnapshots_ = (liveIds) => {
+export const pruneOrphanSnapshots_ = (liveIds, deadline = 0) => {
   try {
     const folder = getArticleCacheFolder_();
     if (typeof folder.getFiles !== 'function') return;
@@ -1019,6 +1070,10 @@ export const pruneOrphanSnapshots_ = (liveIds) => {
     ]);
     const files = folder.getFiles();
     while (files.hasNext()) {
+      if (deadline && Date.now() > deadline) {
+        log_('Snapshot prune deferred to next run (overall deadline)');
+        return;
+      }
       const file = files.next();
       const name = file.getName();
       if (keep.has(name) || !name.endsWith('.json')) continue;
@@ -1057,11 +1112,14 @@ export const ORPHAN_IMAGE_MIN_AGE_MS = 24 * 60 * 60 * 1000;
 export const ORPHAN_IMAGE_PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1000;
 export const ORPHAN_IMAGE_PRUNE_LIMIT = 100;
 
-export const referencedImageIds_ = () => {
+export const referencedImageIds_ = (deadline = 0) => {
   const ids = new Set();
   let snapshots = 0;
   const files = getArticleCacheFolder_().getFiles();
   while (files.hasNext()) {
+    // An incomplete scan must trash nothing: report it as such
+    // and let the caller retry on a later run.
+    if (deadline && Date.now() > deadline) return { ids, snapshots, complete: false };
     const file = files.next();
     if (!file.getName().endsWith('.json')) continue;
     let data;
@@ -1076,15 +1134,21 @@ export const referencedImageIds_ = () => {
       ids.add(match[1]);
     }
   }
-  return { ids, snapshots };
+  return { ids, snapshots, complete: true };
 };
 
-export const pruneOrphanImages_ = (now = Date.now()) => {
+export const pruneOrphanImages_ = (now = Date.now(), deadline = 0) => {
   try {
     const props = PropertiesService.getScriptProperties();
     const lastAt = Number(props.getProperty('ORPHAN_IMAGE_PRUNE_LAST_AT') || 0);
     if (now - lastAt < ORPHAN_IMAGE_PRUNE_INTERVAL_MS) return 0;
-    const { ids, snapshots } = referencedImageIds_();
+    const { ids, snapshots, complete } = referencedImageIds_(deadline);
+    if (!complete) {
+      // Do not stamp ORPHAN_IMAGE_PRUNE_LAST_AT: the next run
+      // retries instead of waiting out the throttle interval.
+      log_('Orphan image prune deferred to next run (overall deadline)');
+      return 0;
+    }
     if (!snapshots || !ids.size) {
       log_(`Orphan image prune skipped: ${snapshots} snapshots, ${ids.size} references`);
       return 0;
@@ -1092,6 +1156,10 @@ export const pruneOrphanImages_ = (now = Date.now()) => {
     let trashed = 0;
     const files = getImageFolder_().getFiles();
     while (files.hasNext() && trashed < ORPHAN_IMAGE_PRUNE_LIMIT) {
+      if (deadline && Date.now() > deadline) {
+        log_('Orphan image prune deferred to next run (overall deadline)');
+        return trashed;
+      }
       const file = files.next();
       if (ids.has(file.getId())) continue;
       if (now - file.getDateCreated().getTime() < ORPHAN_IMAGE_MIN_AGE_MS) continue;
@@ -2100,9 +2168,11 @@ export const extractDocTags_ = (doc) => {
  * `unresolved` id list, so callers can carry those ids over from
  * an older map instead of treating the [] as authoritative.
  */
-export const buildTagsMap_ = (ids, cache, { scanDocs = true } = {}) => {
+export const buildTagsMap_ = (ids, cache, { scanDocs = true, deadline: cap = 0 } = {}) => {
   const tags = {};
-  const deadline = Date.now() + TAGS_RESOLVE_BUDGET_MS;
+  const deadline = cap
+    ? Math.min(Date.now() + TAGS_RESOLVE_BUDGET_MS, cap)
+    : Date.now() + TAGS_RESOLVE_BUDGET_MS;
   const cachedArticles = cache.getAll(ids) || {};
   const missing = [];
   ids.forEach((id) => {
@@ -2120,6 +2190,7 @@ export const buildTagsMap_ = (ids, cache, { scanDocs = true } = {}) => {
   });
   const unscanned = [];
   missing.forEach((id) => {
+    if (Date.now() > deadline) { unscanned.push(id); return; }
     const driveCached = readDriveArticleCache_(id);
     if (driveCached && Array.isArray(driveCached.tags)) tags[id] = driveCached.tags;
     else unscanned.push(id);
@@ -3080,6 +3151,14 @@ export const resolveOgData_ = (urls) => {
       return !failed.has(url);
     });
     if (!misses.length) return result;
+    if (preCacheRunDeadline_ && Date.now() > preCacheRunDeadline_) {
+      // Inside a preCacheAll run past its overall deadline:
+      // keep whatever the caches already gave and fetch nothing.
+      // The URLs are not failure-cached, so the next run (or an
+      // on-demand conversion) resolves them normally.
+      log_(`OG resolve deferred to next run (overall deadline): ${misses.length} URL(s)`);
+      return result;
+    }
 
     // Tier 2: the shared OGP API (ogp-api-gas), when its base URL is
     // set in the OGP_API_BASE_URL script property. The API's own
@@ -3119,7 +3198,9 @@ export const resolveOgData_ = (urls) => {
     // spent the remaining URLs are failure-cached without fetching, so
     // the conversion always finishes; later conversions and the
     // pre-cache trigger keep warming the per-URL cache.
-    const deadline = Date.now() + OG_RESOLVE_BUDGET_MS;
+    const deadline = preCacheRunDeadline_
+      ? Math.min(Date.now() + OG_RESOLVE_BUDGET_MS, preCacheRunDeadline_)
+      : Date.now() + OG_RESOLVE_BUDGET_MS;
     const storeResult_ = (url, data) => {
       if (hasOgData_(data)) {
         result[url] = data;
@@ -3190,7 +3271,9 @@ export const resolveOgData_ = (urls) => {
     // so repeated conversions do not re-request right away.
     let stillUnresolved = misses.filter((url) => unresolved.has(url));
     try {
-      stillUnresolved = resolveOgViaZe_(stillUnresolved, result, cache);
+      if (!(preCacheRunDeadline_ && Date.now() > preCacheRunDeadline_)) {
+        stillUnresolved = resolveOgViaZe_(stillUnresolved, result, cache);
+      }
     } catch (e) {
       log_(`OG ze resolution failed: ${e.message}`);
     }

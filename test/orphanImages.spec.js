@@ -90,6 +90,20 @@ describe('pruneOrphanImages_', () => {
     expect(orphanOld.setTrashed).not.toHaveBeenCalled();
   });
 
+  it('trashes nothing and does not stamp the throttle when the deadline passes mid-scan', () => {
+    const orphanOld = imageFile('orphan-id', NOW - 2 * DAY);
+    setup(
+      [snapshotFile('a.json', '![x](https://lh3.googleusercontent.com/d/kept-id)')],
+      [orphanOld],
+    );
+    // Deadline already in the past: the reference scan is
+    // incomplete, so nothing may be trashed and the next run
+    // must retry instead of waiting out the throttle.
+    expect(Code.pruneOrphanImages_(NOW, Date.now() - 1)).toBe(0);
+    expect(orphanOld.setTrashed).not.toHaveBeenCalled();
+    expect(props.ORPHAN_IMAGE_PRUNE_LAST_AT).toBeUndefined();
+  });
+
   it('throttles to once per interval', () => {
     props.ORPHAN_IMAGE_PRUNE_LAST_AT = String(NOW - 60 * 1000);
     const orphanOld = imageFile('orphan-id', NOW - 2 * DAY);
