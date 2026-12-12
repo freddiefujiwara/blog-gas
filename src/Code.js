@@ -1022,9 +1022,11 @@ export const pruneOrphanSnapshots_ = (liveIds) => {
       const file = files.next();
       const name = file.getName();
       if (keep.has(name) || !name.endsWith('.json')) continue;
-      // A translated snapshot (<id>.en.json / <id>.zh.json) belongs
-      // to its article just like the Japanese snapshot does.
+      // A translated snapshot (<id>.en.json / <id>.zh.json) and
+      // its fragment cache (<id>.en.segments.json) belong to
+      // their article just like the Japanese snapshot does.
       let base = name.slice(0, -'.json'.length);
+      if (base.endsWith('.segments')) base = base.slice(0, -'.segments'.length);
       for (const lang of ARTICLE_LANGS) {
         if (base.endsWith(`.${lang}`)) {
           base = base.slice(0, -lang.length - 1);
@@ -1458,6 +1460,88 @@ export const splitMarkdownSegments_ = (markdown) => {
   return segments;
 };
 
+/** -----------------------------
+ *  Differential translation: a per-article, per-language
+ *  fragment cache (<id>.<lang>.segments.json in the
+ *  article-cache folder) maps fragmentKey_(japanese fragment)
+ *  to its translation. Regeneration-heavy articles (the
+ *  belongings list is rebuilt daily at ~280k characters, the
+ *  reel map is ~55k) change only a few fragments per cycle;
+ *  retranslating the whole body each time burned the daily
+ *  LanguageApp quota and looped through failure cooldowns
+ *  (2026-12-11/12). With the cache, only changed fragments
+ *  reach LanguageApp, and a failed attempt still keeps the
+ *  fragments it finished, so retries converge instead of
+ *  starting over.
+ *  ----------------------------- */
+export const segmentCacheFileName_ = (docId, lang) => `${docId}.${lang}.segments.json`;
+
+// FNV-1a 64-bit over UTF-16 code units, plus the length: a
+// compact, stable key for one prose fragment.
+export const fragmentKey_ = (text) => {
+  const s = String(text);
+  let hash = 0xcbf29ce484222325n;
+  for (let i = 0; i < s.length; i += 1) {
+    hash ^= BigInt(s.charCodeAt(i));
+    hash = (hash * 0x100000001b3n) & 0xffffffffffffffffn;
+  }
+  return `${hash.toString(16)}:${s.length}`;
+};
+
+export const readSegmentCache_ = (docId, lang) => {
+  const data = readJsonFile_(segmentCacheFileName_(docId, lang), {}, 'Segment cache');
+  const cache = {};
+  Object.keys(data).forEach((key) => {
+    if (typeof data[key] === 'string' && data[key]) cache[key] = data[key];
+  });
+  return cache;
+};
+
+export const writeSegmentCache_ = (docId, lang, cache) => {
+  try {
+    writeJsonFile_(segmentCacheFileName_(docId, lang), JSON.stringify(cache));
+  } catch (e) {
+    log_(`Segment cache write failed (${docId}, ${lang}): ${e.message}`);
+  }
+};
+
+// Seed the fragment cache from an existing translation: when
+// the old Japanese markdown and its translation segment into
+// the same shape (same count, same prose/protected pattern,
+// identical protected text), each prose fragment pairs with
+// its translation positionally. Any mismatch seeds nothing —
+// a wrong pairing would serve stale text as fresh. Fragments
+// longer than one LanguageApp call are skipped: they were
+// translated in pieces that cannot be re-split. Returns how
+// many entries were added or changed.
+export const seedSegmentCache_ = (docId, lang, japaneseMarkdown, translatedMarkdown) => {
+  const ja = splitMarkdownSegments_(japaneseMarkdown);
+  const tr = splitMarkdownSegments_(translatedMarkdown);
+  if (ja.length !== tr.length) return 0;
+  const seeded = {};
+  for (let i = 0; i < ja.length; i += 1) {
+    if (ja[i].prose !== tr[i].prose) return 0;
+    if (!ja[i].prose) {
+      if (ja[i].text !== tr[i].text) return 0;
+      continue;
+    }
+    if (ja[i].text.length > TRANSLATE_CHUNK_CHARS) continue;
+    if (!/[\p{L}]/u.test(ja[i].text) || !tr[i].text) continue;
+    seeded[fragmentKey_(ja[i].text)] = tr[i].text;
+  }
+  if (!Object.keys(seeded).length) return 0;
+  const cache = readSegmentCache_(docId, lang);
+  let changed = 0;
+  Object.keys(seeded).forEach((key) => {
+    if (cache[key] !== seeded[key]) {
+      cache[key] = seeded[key];
+      changed += 1;
+    }
+  });
+  if (changed) writeSegmentCache_(docId, lang, cache);
+  return changed;
+};
+
 /**
  * Translate a markdown document from Japanese to `target` (a
  * LanguageApp target code). Prose fragments are batched into
@@ -1474,7 +1558,7 @@ export const splitMarkdownSegments_ = (markdown) => {
  * (epoch ms) aborts the translation between batches the same
  * way, so a batch caller stays inside its time budget.
  */
-export const translateMarkdown_ = (markdown, target, deadline) => {
+export const translateMarkdown_ = (markdown, target, deadline, cacheCtx) => {
   const segments = splitMarkdownSegments_(markdown);
   const units = [];
   segments.forEach((seg, i) => {
@@ -1482,6 +1566,23 @@ export const translateMarkdown_ = (markdown, target, deadline) => {
     splitLongText_(seg.text, TRANSLATE_CHUNK_CHARS).forEach((piece) => units.push({ seg: i, text: piece }));
   });
   const results = new Array(units.length);
+  // Differential translation: cacheCtx.cache maps a fragment key
+  // (see fragmentKey_) to its existing translation. Hits never
+  // reach LanguageApp; misses are recorded into the cache as
+  // they land and cacheCtx.onProgress persists it after every
+  // batch, so a failure (quota, rate limit, deadline) keeps the
+  // fragments already translated and the next attempt only pays
+  // for the rest. Identical fragments in one article share one
+  // translation. cacheCtx.stats, when given, collects
+  // { reused, translated } unique-fragment counts, and
+  // cacheCtx.usedKeys every key the current article needs (the
+  // caller prunes the cache to those after a full success).
+  const cache = cacheCtx && cacheCtx.cache ? cacheCtx.cache : null;
+  const stats = cacheCtx && cacheCtx.stats ? cacheCtx.stats : null;
+  const record = (k, text) => {
+    results[k] = text;
+    if (cache && /[\p{L}]/u.test(units[k].text)) cache[fragmentKey_(units[k].text)] = text;
+  };
   let batch = [];
   let batchLen = 0;
   let retriesLeft = TRANSLATE_RETRY_BUDGET;
@@ -1504,24 +1605,32 @@ export const translateMarkdown_ = (markdown, target, deadline) => {
     const group = batch;
     batch = [];
     batchLen = 0;
-    if (group.length === 1) {
-      results[group[0]] = call(units[group[0]].text);
-      return;
-    }
-    if (group.every(k => !/[\uE000\uE001]/u.test(units[k].text))) {
-      const marked = group.map((k, j) => (j ? `\uE000${j}\uE001` : '') + units[k].text).join('');
-      const parts = call(marked).split(/\uE000(\d+)\uE001/u);
-      const intact = parts.length === group.length * 2 - 1
-        && parts.every((part, j) => (j % 2
-          ? part === String((j + 1) / 2)
-          : Boolean(part.trim()) && !/[\uE000\uE001]/u.test(part)));
-      if (intact) {
-        group.forEach((k, j) => { results[k] = parts[j * 2]; });
+    try {
+      if (group.length === 1) {
+        record(group[0], call(units[group[0]].text));
         return;
       }
+      if (group.every(k => !/[\uE000\uE001]/u.test(units[k].text))) {
+        const marked = group.map((k, j) => (j ? `\uE000${j}\uE001` : '') + units[k].text).join('');
+        const parts = call(marked).split(/\uE000(\d+)\uE001/u);
+        const intact = parts.length === group.length * 2 - 1
+          && parts.every((part, j) => (j % 2
+            ? part === String((j + 1) / 2)
+            : Boolean(part.trim()) && !/[\uE000\uE001]/u.test(part)));
+        if (intact) {
+          group.forEach((k, j) => record(k, parts[j * 2]));
+          return;
+        }
+      }
+      group.forEach(k => record(k, call(units[k].text, true)));
+    } finally {
+      // Persist whatever landed, even when the batch failed
+      // part-way: the retry resumes from the cache instead of
+      // retranslating (and re-burning quota on) these fragments.
+      if (cacheCtx && cacheCtx.onProgress) cacheCtx.onProgress();
     }
-    group.forEach(k => { results[k] = call(units[k].text, true); });
   };
+  const seenKeys = new Map();
   units.forEach((u, k) => {
     // Fragments without letters (numbers, punctuation) need no
     // translation and pass through as they are.
@@ -1529,12 +1638,30 @@ export const translateMarkdown_ = (markdown, target, deadline) => {
       results[k] = u.text;
       return;
     }
+    const key = fragmentKey_(u.text);
+    if (cacheCtx && cacheCtx.usedKeys) cacheCtx.usedKeys.add(key);
+    if (cache && seenKeys.has(key)) {
+      // Same fragment again: filled from the first occurrence
+      // once the batches land (see below).
+      u.duplicateOf = seenKeys.get(key);
+      return;
+    }
+    seenKeys.set(key, k);
+    if (cache && typeof cache[key] === 'string' && cache[key]) {
+      results[k] = cache[key];
+      if (stats) stats.reused += 1;
+      return;
+    }
+    if (stats) stats.translated += 1;
     const need = u.text.length + (batch.length ? String(batch.length).length + 2 : 0);
     if (batch.length && batchLen + need > TRANSLATE_CHUNK_CHARS) flush();
     batch.push(k);
     batchLen += need;
   });
   flush();
+  units.forEach((u, k) => {
+    if (u.duplicateOf !== undefined) results[k] = results[u.duplicateOf];
+  });
   const translatedBySeg = new Map();
   units.forEach((u, k) => {
     translatedBySeg.set(u.seg, (translatedBySeg.get(u.seg) || '') + results[k]);
@@ -1545,14 +1672,44 @@ export const translateMarkdown_ = (markdown, target, deadline) => {
 export const translateArticle_ = (article, lang, deadline) => {
   if (translateQuotaBlocked_()) throw new Error(QUOTA_BLOCKED_MESSAGE);
   const target = LANG_TARGETS[lang];
-  return {
-    id: article.id,
-    // A pinned title is used verbatim and never reaches
-    // LanguageApp at all.
-    title: pinnedTitle_(article.id, lang) || translateText_(article.title, target, deadline),
-    markdown: translateMarkdown_(article.markdown, target, deadline),
-    tags: article.tags,
+  const cache = readSegmentCache_(article.id, lang);
+  const stats = { reused: 0, translated: 0 };
+  const usedKeys = new Set();
+  const cacheCtx = {
+    cache,
+    stats,
+    usedKeys,
+    onProgress: () => writeSegmentCache_(article.id, lang, cache),
   };
+  // A pinned title is used verbatim and never reaches
+  // LanguageApp at all. An unpinned title rides the fragment
+  // cache like any other fragment, so an unchanged title is
+  // not retranslated (and cannot drift) on every cycle.
+  let title = pinnedTitle_(article.id, lang);
+  if (!title) {
+    const titleKey = fragmentKey_(article.title);
+    usedKeys.add(titleKey);
+    if (typeof cache[titleKey] === 'string' && cache[titleKey]) {
+      title = cache[titleKey];
+      stats.reused += 1;
+    } else {
+      title = translateText_(article.title, target, deadline);
+      cache[titleKey] = title;
+      stats.translated += 1;
+      cacheCtx.onProgress();
+    }
+  }
+  const markdown = translateMarkdown_(article.markdown, target, deadline, cacheCtx);
+  // Full success: prune the cache to the fragments the current
+  // article uses, so it stays bounded by the article's size
+  // instead of accumulating every past wording.
+  const pruned = {};
+  usedKeys.forEach((key) => {
+    if (typeof cache[key] === 'string' && cache[key]) pruned[key] = cache[key];
+  });
+  writeSegmentCache_(article.id, lang, pruned);
+  console.log(`Translation fragments reused ${stats.reused}, translated ${stats.translated} (${lang})`);
+  return { id: article.id, title, markdown, tags: article.tags };
 };
 
 /**
@@ -1687,15 +1844,24 @@ export const applyLineSplice_ = (targetMarkdown, sourceMarkdown, indices) => {
 // they can never be stranded by the ordering of reads against
 // the periodic run.
 export const carryTranslationsOver_ = (id, previous, article, modifiedTime) => {
-  if (!previous || previous.title !== article.title) return [];
-  const indices = spliceableDiffIndices_(previous.markdown, article.markdown);
-  if (!indices) return [];
+  if (!previous) return [];
+  const indices = previous.title === article.title
+    ? spliceableDiffIndices_(previous.markdown, article.markdown)
+    : null;
   const carried = [];
   for (const lang of ARTICLE_LANGS) {
     const recorded = readLangTitles_(lang)[id];
     if (recorded && modifiedTime != null && recorded.sourceModified === modifiedTime) continue;
     const old = readDriveArticleLangCacheRaw_(id, lang);
     if (!old) continue;
+    // Even when the change is not spliceable, the outgoing
+    // Japanese/translation pair seeds the fragment cache, so
+    // the retranslation that follows only pays for the
+    // fragments that actually changed (differential
+    // translation). Seeding is alignment-checked and writes
+    // only when it adds entries.
+    seedSegmentCache_(id, lang, previous.markdown, old.markdown);
+    if (!indices) continue;
     const title = pinnedTitle_(id, lang)
       || (typeof old.title === 'string' && old.title)
       || (recorded && recorded.title);
