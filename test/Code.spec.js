@@ -3849,7 +3849,7 @@ describe('Music markers', () => {
       name,
       content,
       getName: () => name,
-      getBlob: () => ({ getDataAsString: () => content }),
+      getBlob: function () { const self = this; return { getDataAsString: () => self.content }; },
       setContent: vi.fn(function (c) { this.content = c; }),
       setTrashed: vi.fn(),
     });
@@ -4079,6 +4079,93 @@ describe('Music markers', () => {
         expect(() => Code.translateMarkdown_('本文です\n', 'en', Date.now() - 1)).toThrow('Translation deadline exceeded');
         expect(() => Code.translateArticle_({ id: 'x', title: '題名', markdown: '本文\n', tags: [] }, 'en', Date.now() - 1)).toThrow('Translation deadline exceeded');
         expect(mockLanguageApp.translate).not.toHaveBeenCalled();
+      });
+    });
+
+    describe('differential translation', () => {
+      beforeEach(() => {
+        mockDriveApp.getFolderById.mockReturnValue(articleFolder([]));
+        mockDriveApp.getFileById.mockReturnValue({ getLastUpdated: () => new Date(MODIFIED) });
+      });
+
+      it('reuses cached fragments and only translates the changed one', () => {
+        const article = { id: 'doc-d', title: '題名', markdown: '一行目です\n\n二行目です\n', tags: [] };
+        const first = Code.translateArticle_(article, 'en');
+        expect(first.markdown).toBe('[en]一行目です\n\n[en]二行目です\n');
+        expect(stored.has('doc-d.en.segments.json')).toBe(true);
+
+        mockLanguageApp.translate.mockClear();
+        const changed = { ...article, markdown: '一行目です\n\n書き換えた行です\n' };
+        const second = Code.translateArticle_(changed, 'en');
+        expect(second.markdown).toBe('[en]一行目です\n\n[en]書き換えた行です\n');
+        expect(second.title).toBe('[en]題名');
+        // Only the changed fragment reached LanguageApp.
+        const inputs = mockLanguageApp.translate.mock.calls.map((c) => c[0]);
+        expect(inputs).toEqual(['書き換えた行です']);
+      });
+
+      it('makes no LanguageApp call when nothing changed', () => {
+        const article = { id: 'doc-d', title: '題名', markdown: '本文です\n', tags: [] };
+        Code.translateArticle_(article, 'en');
+        mockLanguageApp.translate.mockClear();
+        const again = Code.translateArticle_(article, 'en');
+        expect(again.markdown).toBe('[en]本文です\n');
+        expect(mockLanguageApp.translate).not.toHaveBeenCalled();
+      });
+
+      it('keeps translated fragments in the cache when a later batch fails', () => {
+        // Two batches: the first lands, the second fails. The
+        // cache must hold the first batch so the retry resumes.
+        const para = (n) => `段落${n}です。` + '語'.repeat(3000);
+        const markdown = [para(1), para(2)].join('\n\n');
+        let calls = 0;
+        mockLanguageApp.translate.mockImplementation((text, source, target) => {
+          calls += 1;
+          if (calls > 1 && text.includes('段落2')) throw new Error('rate limited');
+          return tagTranslate(text, source, target);
+        });
+        const article = { id: 'doc-d', title: '題名', markdown, tags: [] };
+        expect(() => Code.translateArticle_(article, 'en')).toThrow('rate limited');
+        const cache = JSON.parse(stored.get('doc-d.en.segments.json').content);
+        expect(Object.values(cache).some((v) => v.includes('段落1'))).toBe(true);
+
+        mockLanguageApp.translate.mockClear();
+        mockLanguageApp.translate.mockImplementation(tagTranslate);
+        const out = Code.translateArticle_(article, 'en');
+        expect(out.markdown).toContain('[en]段落1です。');
+        expect(out.markdown).toContain('[en]段落2です。');
+        const inputs = mockLanguageApp.translate.mock.calls.map((c) => c[0]);
+        expect(inputs.some((t) => t.includes('段落1'))).toBe(false);
+      });
+
+      it('seeds the cache from an aligned previous translation', () => {
+        const ja = '一行目です\n\n二行目です\n';
+        const en = 'First line\n\nSecond line\n';
+        expect(Code.seedSegmentCache_('doc-d', 'en', ja, en)).toBe(2);
+        mockLanguageApp.translate.mockClear();
+        const out = Code.translateArticle_(
+          { id: 'doc-d', title: '題名', markdown: '一行目です\n\n新しい行です\n', tags: [] }, 'en');
+        expect(out.markdown).toBe('First line\n\n[en]新しい行です\n');
+        const inputs = mockLanguageApp.translate.mock.calls.map((c) => c[0]);
+        expect(inputs.some((t) => t.includes('一行目'))).toBe(false);
+      });
+
+      it('seeds nothing when the previous translation does not align', () => {
+        // Different segment counts: pairing would be guesswork.
+        expect(Code.seedSegmentCache_('doc-d', 'en', '一行目です\n\n二行目です\n', 'Only one line\n')).toBe(0);
+        // Protected material differs: not the same document shape.
+        expect(Code.seedSegmentCache_('doc-d', 'en',
+          '[文](https://example.com/a)\n', '[Text](https://example.com/b)\n')).toBe(0);
+        expect(stored.has('doc-d.en.segments.json')).toBe(false);
+      });
+
+      it('prunes the cache to the current fragments after success', () => {
+        const article = { id: 'doc-d', title: '題名', markdown: '古い行です\n', tags: [] };
+        Code.translateArticle_(article, 'en');
+        Code.translateArticle_({ ...article, markdown: '新しい行です\n' }, 'en');
+        const cache = JSON.parse(stored.get('doc-d.en.segments.json').content);
+        expect(Object.values(cache)).not.toContain('[en]古い行です');
+        expect(Object.values(cache)).toContain('[en]新しい行です');
       });
     });
 
