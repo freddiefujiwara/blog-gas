@@ -13,10 +13,15 @@ const build = ({
   const distManifestPath = pathModule.join(distDir, "appsscript.json");
 
   fsModule.mkdirSync(distDir, { recursive: true });
-  const source = fsModule.readFileSync(srcPath, "utf8");
-  const compiled = source
-    .replace(/^export\s+/gm, "")
-    .replace(/^export\s*\{[^}]*\};?\s*$/gm, "");
+  const translationMarkdownPath = pathModule.join(rootDir, "src", "translationMarkdown.js");
+  // Inline pure helpers first and keep the deployed GAS entry points
+  // in the same single file as before.
+  const compiled = [translationMarkdownPath, srcPath]
+    .map((file) => fsModule.readFileSync(file, "utf8")
+      .replace(/^import [^\n]+\n/gm, "")
+      .replace(/^export \{[^}]+\};\n/gm, "")
+      .replace(/^export /gm, ""))
+    .join("\n");
   fsModule.writeFileSync(distPath, compiled);
   fsModule.copyFileSync(appsscriptPath, distManifestPath);
 };
