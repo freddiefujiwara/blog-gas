@@ -4433,6 +4433,40 @@ describe('Music markers', () => {
         expect(JSON.parse(stored.get('titles-zh.json').content)['doc-x'].sourceModified).toBe(MODIFIED);
       });
 
+      it('refreshes the translation-status snapshot for the articles it translated', () => {
+        stored.set('index.json', makeFile('index.json', JSON.stringify({ 'doc-x': { sourceModified: MODIFIED, title: '題名', tags: [] } })));
+        stored.set('doc-x.json', makeFile('doc-x.json', JSON.stringify({ id: 'doc-x', title: '題名', markdown: '本文です\n', tags: [], sourceModified: MODIFIED })));
+        const seededAt = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+        stored.set('translation-status.json', makeFile('translation-status.json', JSON.stringify({
+          generatedAt: seededAt,
+          total: 2,
+          languages: {
+            en: { fresh: 1, stale: 0, missing: 1 },
+            zh: { fresh: 0, stale: 0, missing: 2 },
+          },
+          articles: [
+            { id: 'doc-x', title: '題名', en: 'missing', zh: 'missing' },
+            { id: 'id-other', title: '他', en: 'fresh', zh: 'missing' },
+          ],
+        })));
+        mockDriveApp.getFolderById.mockReturnValue(articleFolder([docFile('doc-x', '題名')]));
+
+        Code.preCacheAll();
+
+        const status = JSON.parse(stored.get('translation-status.json').content);
+        expect(status.articles).toEqual([
+          { id: 'doc-x', title: '題名', en: 'fresh', zh: 'fresh' },
+          { id: 'id-other', title: '他', en: 'fresh', zh: 'missing' },
+        ]);
+        expect(status.languages).toEqual({
+          en: { fresh: 2, stale: 0, missing: 0 },
+          zh: { fresh: 1, stale: 0, missing: 1 },
+        });
+        expect(Date.parse(status.generatedAt)).toBeGreaterThan(Date.parse(seededAt));
+        expect(mockCache.put).toHaveBeenCalledWith(
+          Code.TRANSLATION_STATUS_CACHE_KEY, expect.any(String), Code.CACHE_TTL);
+      });
+
       it('defers translations past the snapshot budget to a later run', () => {
         // The clock crosses the snapshot deadline during the
         // first non-hot article's own conversion: that article is
@@ -5462,6 +5496,94 @@ describe('Translation status endpoint', () => {
 
     expect(status.articles[0].en).toBe('fresh');
     expect(blobSpy).not.toHaveBeenCalled();
+  });
+
+  const seedStatus = (generatedAt, articles) => {
+    const languages = { en: { fresh: 0, stale: 0, missing: 0 }, zh: { fresh: 0, stale: 0, missing: 0 } };
+    articles.forEach((a) => { languages.en[a.en] += 1; languages.zh[a.zh] += 1; });
+    putFile('translation-status.json', {
+      generatedAt, total: articles.length, languages, articles,
+    });
+  };
+
+  it('refreshes only the translated article in the persisted snapshot, without scanning the folder', () => {
+    const seededAt = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+    seedStatus(seededAt, [
+      { id: 'id-a', title: '2026-01-02 A', en: 'fresh', zh: 'missing' },
+      { id: 'id-b', title: '2026-01-01 B', en: 'stale', zh: 'fresh' },
+    ]);
+    cacheFolder.getFilesByName.mockClear();
+    cacheFolder.getFiles.mockClear();
+
+    const status = Code.refreshTranslationStatusForArticles_(
+      new Map([['id-a', new Set(['zh'])]]), { 'id-a': '2026-01-02 A' });
+
+    expect(status.articles).toEqual([
+      { id: 'id-a', title: '2026-01-02 A', en: 'fresh', zh: 'fresh' },
+      { id: 'id-b', title: '2026-01-01 B', en: 'stale', zh: 'fresh' },
+    ]);
+    expect(status.languages).toEqual({
+      en: { fresh: 1, stale: 1, missing: 0 },
+      zh: { fresh: 2, stale: 0, missing: 0 },
+    });
+    expect(status.total).toBe(2);
+    expect(Date.parse(status.generatedAt)).toBeGreaterThan(Date.parse(seededAt));
+    // Only the status file itself was touched: no folder scan,
+    // no other article's snapshots.
+    expect(cacheFolder.getFiles).not.toHaveBeenCalled();
+    expect(new Set(cacheFolder.getFilesByName.mock.calls.map((c) => c[0])))
+      .toEqual(new Set(['translation-status.json']));
+    // Persisted to Drive and mirrored into CacheService.
+    const persisted = JSON.parse(stored.get('translation-status.json')[0].content);
+    expect(persisted.articles[0].zh).toBe('fresh');
+    expect(mockCache.put).toHaveBeenCalledWith(
+      Code.TRANSLATION_STATUS_CACHE_KEY, expect.any(String), Code.CACHE_TTL);
+  });
+
+  it('adds an entry for a translated article missing from the snapshot, reading only its own files', () => {
+    seedStatus(new Date().toISOString(), [
+      { id: 'id-b', title: '2026-01-01 B', en: 'fresh', zh: 'fresh' },
+    ]);
+    putSnapshot('id-a', null, MODIFIED);
+    putSnapshot('id-a', 'en', MODIFIED - 1);
+    cacheFolder.getFilesByName.mockClear();
+    cacheFolder.getFiles.mockClear();
+
+    const status = Code.refreshTranslationStatusForArticles_(
+      new Map([['id-a', new Set(['zh'])]]), { 'id-a': '2026-01-02 A' });
+
+    expect(status.articles).toEqual([
+      { id: 'id-a', title: '2026-01-02 A', en: 'stale', zh: 'fresh' },
+      { id: 'id-b', title: '2026-01-01 B', en: 'fresh', zh: 'fresh' },
+    ]);
+    expect(status.total).toBe(2);
+    expect(cacheFolder.getFiles).not.toHaveBeenCalled();
+    expect(new Set(cacheFolder.getFilesByName.mock.calls.map((c) => c[0]))).toEqual(new Set([
+      'translation-status.json', 'id-a.json', 'id-a.en.json',
+    ]));
+  });
+
+  it('leaves a snapshot older than the serve window for the endpoint to recompute in full', () => {
+    const seededAt = new Date(Date.now() - Code.TRANSLATION_STATUS_SERVE_MS - 1000).toISOString();
+    seedStatus(seededAt, [
+      { id: 'id-a', title: '2026-01-02 A', en: 'fresh', zh: 'missing' },
+    ]);
+
+    const status = Code.refreshTranslationStatusForArticles_(
+      new Map([['id-a', new Set(['zh'])]]), { 'id-a': '2026-01-02 A' });
+
+    expect(status).toBeNull();
+    const persisted = JSON.parse(stored.get('translation-status.json')[0].content);
+    expect(persisted.generatedAt).toBe(seededAt);
+    expect(persisted.articles[0].zh).toBe('missing');
+  });
+
+  it('does nothing when no status snapshot exists yet', () => {
+    const status = Code.refreshTranslationStatusForArticles_(
+      new Map([['id-a', new Set(['en', 'zh'])]]), { 'id-a': 'A' });
+
+    expect(status).toBeNull();
+    expect(stored.has('translation-status.json')).toBe(false);
   });
 
 });

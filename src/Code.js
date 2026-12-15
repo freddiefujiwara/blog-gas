@@ -163,6 +163,16 @@ export const preCacheAll = (forceDispatch = false) => {
   // silently (2026-12-11: a whole day of silent skips).
   let quotaSkips = 0;
   let cooldownSkips = 0;
+  // Article id -> languages whose translation landed (or was
+  // carried over) in this run. At the tail of the run the
+  // persisted translation-status snapshot is updated for these
+  // articles only, so the dashboard display catches up with the
+  // batch without rescanning every article's snapshots.
+  const translatedLangsById = new Map();
+  const noteTranslated_ = (id, lang) => {
+    if (!translatedLangsById.has(id)) translatedLangsById.set(id, new Set());
+    translatedLangsById.get(id).add(lang);
+  };
 
   // Freshness is decided from the snapshot index (one small file)
   // instead of downloading every snapshot just to compare stamps:
@@ -238,6 +248,7 @@ export const preCacheAll = (forceDispatch = false) => {
         langTitles[lang][id] = entry;
         langTitlesRemoved[lang].delete(id);
         recordLangTitle_(lang, id, entry);
+        noteTranslated_(id, lang);
         console.log(`Translated: ${translated.title} (${lang})`);
       } catch (e) {
         if (isTranslateQuotaStop_(e)) quotaExhausted = true;
@@ -267,6 +278,7 @@ export const preCacheAll = (forceDispatch = false) => {
     for (const { lang, title } of carryTranslationsOver_(id, previous, article, modifiedById[id])) {
       langTitles[lang][id] = { title, sourceModified: modifiedById[id] };
       langTitlesRemoved[lang].delete(id);
+      noteTranslated_(id, lang);
       console.log(`Translation carried over: ${title} (${lang})`);
     }
   };
@@ -482,6 +494,21 @@ export const preCacheAll = (forceDispatch = false) => {
     else console.error(`Failed to save tags: ${e.message}`);
   }
   stageLog('tags');
+
+  // Refresh the persisted translation-status snapshot for the
+  // articles translated in this run only (see
+  // refreshTranslationStatusForArticles_): the served snapshot
+  // otherwise keeps reporting them untranslated until its
+  // 6-hour serve window expires and the endpoint recomputes.
+  // Best-effort, like the dispatch below.
+  if (translatedLangsById.size) {
+    try {
+      refreshTranslationStatusForArticles_(translatedLangsById, titles);
+    } catch (e) {
+      console.error(`Translation status refresh failed: ${e.message}`);
+    }
+    stageLog('translation status');
+  }
 
   // Kick the blog's shell/OGP generation when articles have been
   // published since the previous run. Fully best-effort: a failure
@@ -875,9 +902,12 @@ export const writeSnapshotIndex_ = (index) => {
  *  CacheService for serving. The endpoint recomputes only when
  *  the snapshot is missing or older than
  *  TRANSLATION_STATUS_SERVE_MS, so the served generatedAt can
- *  never drift without bound. (preCacheAll used to refresh it
- *  proactively; that warming was removed in the 2026-12-09
- *  slimming, leaving the serve window as the refresh trigger.)
+ *  never drift without bound. Between recomputations,
+ *  preCacheAll updates the snapshot incrementally for the
+ *  articles it translated in that run only
+ *  (refreshTranslationStatusForArticles_), so a finished
+ *  translation stops showing as untranslated without a full
+ *  rescan of every article.
  *  ----------------------------- */
 
 // The sourceModified stamps of every snapshot file in the
@@ -1012,6 +1042,91 @@ export const computeAndStoreTranslationStatus_ = () => {
     log_(`Translation status write failed: ${e.message}`);
   }
   cacheTranslationStatus_(status);
+  return status;
+};
+
+// The sourceModified stamps of one named snapshot file (every
+// copy under that name), or [] when it does not exist.
+const snapshotStampsByName_ = (fileName) => {
+  const stamps = [];
+  try {
+    const files = getArticleCacheFolder_().getFilesByName(fileName);
+    const seen = new Set();
+    while (files.hasNext()) {
+      const file = files.next();
+      const key = typeof file.getId === 'function' ? file.getId() : file;
+      if (seen.has(key)) break;
+      seen.add(key);
+      try {
+        const data = JSON.parse(file.getBlob().getDataAsString('UTF-8'));
+        if (data && typeof data.sourceModified === 'number') stamps.push(data.sourceModified);
+      } catch (e) { /* an unreadable copy proves nothing */ }
+    }
+  } catch (e) { /* treated as absent */ }
+  return stamps;
+};
+
+// Incremental refresh of the persisted status snapshot after a
+// translation batch: only the articles translated in that run
+// are touched. `translatedLangsById` maps article id -> the
+// languages whose translation just landed (fresh by
+// construction); every other article's entry is carried over
+// as-is, and no other article's snapshot files are read. The
+// one exception is a translated article with no entry yet
+// (published since the snapshot was computed): its remaining
+// language is resolved from its own snapshot files, still
+// touching that article only.
+//
+// A missing snapshot, or one already older than the serve
+// window, is left alone: the endpoint recomputes it in full
+// on the next request, and stamping a partial update as
+// current would only extend the staleness of every other
+// entry by another serve window.
+export const refreshTranslationStatusForArticles_ = (translatedLangsById, titlesById = {}) => {
+  if (!translatedLangsById || !translatedLangsById.size) return null;
+  const snapshot = readTranslationStatusSnapshot_();
+  if (!snapshot || translationStatusAgeMs_(snapshot) > TRANSLATION_STATUS_SERVE_MS) return null;
+  const articles = snapshot.articles.map((a) => ({ ...a }));
+  const byId = new Map(articles.map((a) => [a.id, a]));
+  for (const [id, langs] of translatedLangsById) {
+    let entry = byId.get(id);
+    if (!entry) {
+      entry = { id, title: titlesById[id] || id };
+      const japaneseStamps = snapshotStampsByName_(`${id}.json`);
+      const japaneseStamp = japaneseStamps.length ? Math.max(...japaneseStamps) : null;
+      for (const lang of ARTICLE_LANGS) {
+        entry[lang] = langs.has(lang)
+          ? 'fresh'
+          : langSnapshotStatus_(id, lang, japaneseStamp,
+            new Map([[langSnapshotFileName_(id, lang), snapshotStampsByName_(langSnapshotFileName_(id, lang))]]));
+      }
+      articles.unshift(entry);
+      byId.set(id, entry);
+      continue;
+    }
+    if (titlesById[id]) entry.title = titlesById[id];
+    for (const lang of langs) entry[lang] = 'fresh';
+  }
+  const languages = {};
+  ARTICLE_LANGS.forEach((lang) => { languages[lang] = { fresh: 0, stale: 0, missing: 0 }; });
+  for (const article of articles) {
+    for (const lang of ARTICLE_LANGS) {
+      if (article[lang] in languages[lang]) languages[lang][article[lang]] += 1;
+    }
+  }
+  const status = {
+    generatedAt: new Date().toISOString(),
+    total: articles.length,
+    languages,
+    articles,
+  };
+  try {
+    writeJsonFile_(TRANSLATION_STATUS_FILE_NAME, JSON.stringify(status));
+  } catch (e) {
+    log_(`Translation status write failed: ${e.message}`);
+  }
+  cacheTranslationStatus_(status);
+  console.log(`Translation status refreshed for ${translatedLangsById.size} article(s)`);
   return status;
 };
 
