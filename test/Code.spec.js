@@ -5433,4 +5433,35 @@ describe('Translation status endpoint', () => {
     expect(second.articles[0].en).toBe('fresh');
   });
 
+  it('serves the CacheService copy without touching Drive', () => {
+    const cached = {
+      generatedAt: new Date().toISOString(),
+      total: 1,
+      languages: { en: { fresh: 1, stale: 0, missing: 0 }, zh: { fresh: 1, stale: 0, missing: 0 } },
+      articles: [{ id: 'id-a', title: '2026-01-01 A', en: 'fresh', zh: 'fresh' }],
+    };
+    mockCache.get.mockImplementation((key) =>
+      key === Code.TRANSLATION_STATUS_CACHE_KEY ? JSON.stringify(cached) : null);
+    try {
+      expect(callStatus()).toEqual(cached);
+      expect(cacheFolder.getFilesByName).not.toHaveBeenCalled();
+      expect(cacheFolder.getFiles).not.toHaveBeenCalled();
+    } finally {
+      mockCache.get.mockReset();
+    }
+  });
+
+  it('does not read non-snapshot files when recomputing', () => {
+    docFiles = [docFile('id-a', '2026-01-01 A')];
+    putSnapshot('id-a', null, MODIFIED);
+    putSnapshot('id-a', 'en', MODIFIED);
+    const segment = putFile('id-a.en.segments.json', { sourceModified: MODIFIED });
+    const blobSpy = vi.spyOn(segment, 'getBlob');
+
+    const status = callStatus();
+
+    expect(status.articles[0].en).toBe('fresh');
+    expect(blobSpy).not.toHaveBeenCalled();
+  });
+
 });
