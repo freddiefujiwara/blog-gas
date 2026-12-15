@@ -871,12 +871,13 @@ export const writeSnapshotIndex_ = (index) => {
  *  /social dashboard calls this endpoint directly and waited
  *  ~3 minutes). The endpoint therefore serves a persisted
  *  snapshot of the result (translation-status.json in the cache
- *  folder, next to the snapshot index): preCacheAll refreshes
- *  it whenever it is older than TRANSLATION_STATUS_REFRESH_MS,
- *  and the endpoint itself recomputes only when the snapshot
- *  is missing or older than TRANSLATION_STATUS_SERVE_MS, so
- *  the served generatedAt can never drift without bound even
- *  if the trigger stops running.
+ *  folder, next to the snapshot index), mirrored into
+ *  CacheService for serving. The endpoint recomputes only when
+ *  the snapshot is missing or older than
+ *  TRANSLATION_STATUS_SERVE_MS, so the served generatedAt can
+ *  never drift without bound. (preCacheAll used to refresh it
+ *  proactively; that warming was removed in the 2026-12-09
+ *  slimming, leaving the serve window as the refresh trigger.)
  *  ----------------------------- */
 
 // The sourceModified stamps of every snapshot file in the
@@ -899,6 +900,13 @@ export const collectSnapshotStamps_ = () => {
       const key = typeof file.getId === 'function' ? file.getId() : file;
       if (seen.has(key)) break;
       seen.add(key);
+      // Only article snapshots carry a stamp worth collecting.
+      // The folder also holds segment caches, the titles/tags
+      // maps, the index and this status snapshot itself; reading
+      // and parsing those (22 segment files, ~0.5 MB in
+      // production on 2026-12-15) is pure waste on every
+      // recomputation.
+      if (!/^[A-Za-z0-9_-]+(\.(en|zh))?\.json$/.test(file.getName())) continue;
       try {
         const data = JSON.parse(file.getBlob().getDataAsString('UTF-8'));
         if (data && typeof data.sourceModified === 'number') {
@@ -962,6 +970,12 @@ export const translationStatus_ = () => {
 };
 
 export const TRANSLATION_STATUS_FILE_NAME = 'translation-status.json';
+// CacheService copy of the served snapshot. Serving the Drive
+// copy costs a getFilesByName search plus a blob read on every
+// request (measured 4.0-7.5 s end to end on 2026-12-15, against
+// ~3.2 s for the CacheService-backed titles endpoint); the
+// payload is ~14 KB, well inside the cache size limit.
+export const TRANSLATION_STATUS_CACHE_KEY = 'translation-status';
 // The endpoint recomputes synchronously once the persisted
 // snapshot is older than this, bounding its staleness even
 // when no trigger refreshes it.
@@ -981,6 +995,15 @@ const translationStatusAgeMs_ = (snapshot) => Date.now() - Date.parse(snapshot.g
 // Computes the status and persists it as the served snapshot.
 // The persist is best-effort: a write failure is logged and the
 // computed status is still returned.
+const cacheTranslationStatus_ = (status) => {
+  try {
+    const payload = JSON.stringify(status);
+    if (payload.length < CACHE_SIZE_LIMIT) {
+      CacheService.getScriptCache().put(TRANSLATION_STATUS_CACHE_KEY, payload, CACHE_TTL);
+    }
+  } catch (e) { /* the Drive copy below is the durable one */ }
+};
+
 export const computeAndStoreTranslationStatus_ = () => {
   const status = translationStatus_();
   try {
@@ -988,14 +1011,27 @@ export const computeAndStoreTranslationStatus_ = () => {
   } catch (e) {
     log_(`Translation status write failed: ${e.message}`);
   }
+  cacheTranslationStatus_(status);
   return status;
 };
 
 // What the endpoint serves: the persisted snapshot while it is
 // inside the serve window, a fresh computation otherwise.
 export const translationStatusResponse_ = () => {
+  try {
+    const cached = CacheService.getScriptCache().get(TRANSLATION_STATUS_CACHE_KEY);
+    if (cached) {
+      const snapshot = JSON.parse(cached);
+      if (snapshot && Array.isArray(snapshot.articles)
+        && !Number.isNaN(Date.parse(snapshot.generatedAt))
+        && translationStatusAgeMs_(snapshot) <= TRANSLATION_STATUS_SERVE_MS) return snapshot;
+    }
+  } catch (e) { /* fall through to the Drive copy */ }
   const snapshot = readTranslationStatusSnapshot_();
-  if (snapshot && translationStatusAgeMs_(snapshot) <= TRANSLATION_STATUS_SERVE_MS) return snapshot;
+  if (snapshot && translationStatusAgeMs_(snapshot) <= TRANSLATION_STATUS_SERVE_MS) {
+    cacheTranslationStatus_(snapshot);
+    return snapshot;
+  }
   return computeAndStoreTranslationStatus_();
 };
 
