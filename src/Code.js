@@ -3336,9 +3336,14 @@ export const isGrayoutMarkerElement_ = (el) => markerFromElement_(el, parseGrayo
 
 export const linkCardMarkdown_ = (url, og) => {
   if (!og || (!og.title && !og.image)) return null;
-  const title = og.title || url;
+  // OG text can carry blank lines (SpeakerDeck descriptions end with
+  // "\r\n\r\n<event URL>"); left as-is, the markdown renderer splits
+  // the card HTML at the blank line and an empty box appears.
+  const oneLine = (value) => ogText_(value).replace(/\s+/g, ' ').trim();
+  const title = oneLine(og.title) || oneLine(url);
   const img = og.image ? `<img class="link-card-image" src="${escapeXml_(og.image)}" alt="">` : '';
-  const desc = og.description ? `<span class="link-card-description">${escapeXml_(og.description)}</span>` : '';
+  const description = og.description ? oneLine(og.description) : '';
+  const desc = og.description ? `<span class="link-card-description">${escapeXml_(description)}</span>` : '';
   const domainMatch = String(url).match(/^https?:\/\/([^/]+)/);
   const domain = domainMatch ? domainMatch[1] : '';
   const cardClass = grayoutCardUrls_[url] ? 'link-card is-grayout' : 'link-card';
