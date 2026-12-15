@@ -2228,6 +2228,19 @@ describe('Code.js', () => {
         expect(html).toContain('<span class="link-card-domain">example.com</span>');
       });
 
+      it('collapses blank lines in OG text so the card does not split', () => {
+        const html = Code.linkCardMarkdown_(URL_A, {
+          title: 'T\n\nT2',
+          image: '',
+          description: '2026-12-15 e2e japan meetup #1\r\n\r\nhttps://example.com/event/1/',
+        });
+        expect(html).toContain('<span class="link-card-title">T T2</span>');
+        expect(html).toContain(
+          '<span class="link-card-description">2026-12-15 e2e japan meetup #1 https://example.com/event/1/</span>',
+        );
+        expect(html).not.toContain('\n\n');
+      });
+
       it('omits the image and description when absent', () => {
         const html = Code.linkCardMarkdown_(URL_A, { title: 'T', image: '', description: '' });
         expect(html).not.toContain('<img');
