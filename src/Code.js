@@ -22,6 +22,82 @@ export const getConfig_ = () => {
 };
 // One script property as a string ('' when unset).
 const scriptProperty_ = (name) => String(PropertiesService.getScriptProperties().getProperty(name) || '');
+
+// --- UrlFetch consumption meter ---
+// Counts UrlFetchApp.fetch / fetchAll calls per Pacific Time day
+// (the Apps Script UrlFetch quota resets at midnight Pacific) in
+// Script Properties under urlfetch_count_YYYY-MM-DD, keeping the
+// most recent 14 days. Metering never breaks the caller: every
+// failure is swallowed, and metering itself uses no UrlFetch.
+// Read the counts back with action=urlfetch_stats.
+const URLFETCH_COUNT_PREFIX_ = 'urlfetch_count_';
+const URLFETCH_COUNT_KEEP_DAYS_ = 14;
+let urlFetchCleanupDate_ = '';
+
+function urlFetchPacificDate_(now) {
+  const date = now || new Date();
+  try {
+    const formatted = Utilities.formatDate(date, 'America/Los_Angeles', 'yyyy-MM-dd');
+    if (/^\d{4}-\d{2}-\d{2}$/.test(formatted)) return formatted;
+  } catch (err) { /* fall through to Intl */ }
+  try {
+    const formatted = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit',
+    }).format(date);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(formatted)) return formatted;
+  } catch (err) { /* fall through to UTC */ }
+  return date.toISOString().slice(0, 10);
+}
+
+function recordUrlFetch_(count) {
+  try {
+    const n = Number(count);
+    if (!Number.isFinite(n) || n <= 0) return;
+    const props = PropertiesService.getScriptProperties();
+    const today = urlFetchPacificDate_();
+    const key = URLFETCH_COUNT_PREFIX_ + today;
+    const current = parseInt(props.getProperty(key), 10);
+    props.setProperty(key, String((Number.isFinite(current) ? current : 0) + n));
+    if (urlFetchCleanupDate_ !== today) {
+      urlFetchCleanupDate_ = today;
+      const cutoff = new Date(today + 'T00:00:00Z');
+      cutoff.setUTCDate(cutoff.getUTCDate() - (URLFETCH_COUNT_KEEP_DAYS_ - 1));
+      const cutoffKey = URLFETCH_COUNT_PREFIX_ + cutoff.toISOString().slice(0, 10);
+      const all = props.getProperties ? props.getProperties() : {};
+      Object.keys(all || {}).forEach((k) => {
+        if (/^urlfetch_count_\d{4}-\d{2}-\d{2}$/.test(k) && k < cutoffKey) {
+          try { props.deleteProperty(k); } catch (err) { /* ignore */ }
+        }
+      });
+    }
+  } catch (err) { /* metering must never break the caller */ }
+}
+
+function meteredFetch_(url, params) {
+  recordUrlFetch_(1);
+  return params === undefined ? UrlFetchApp.fetch(url) : UrlFetchApp.fetch(url, params);
+}
+
+function meteredFetchAll_(requests) {
+  recordUrlFetch_(Array.isArray(requests) ? requests.length : 0);
+  return UrlFetchApp.fetchAll(requests);
+}
+
+function urlFetchStats_() {
+  const counts = {};
+  try {
+    const props = PropertiesService.getScriptProperties();
+    const all = props.getProperties ? props.getProperties() : {};
+    Object.keys(all || {}).sort().forEach((k) => {
+      const match = /^urlfetch_count_(\d{4}-\d{2}-\d{2})$/.exec(k);
+      if (!match) return;
+      const value = parseInt(all[k], 10);
+      counts[match[1]] = Number.isFinite(value) ? value : 0;
+    });
+  } catch (err) { /* return whatever was collected */ }
+  return { ok: true, counts };
+}
+
 export const CACHE_TTL = 600;
 export const CACHE_SIZE_LIMIT = 100000;
 export const PRE_CACHE_LIMIT = 10;
@@ -1989,7 +2065,7 @@ export const dispatchOgpGenerationForNewArticles_ = (currentIds, updatedIds = []
     console.log(`OGP dispatch skipped (GITHUB_DISPATCH_TOKEN unset): ${changedIds.length} changed article(s)`);
     return;
   }
-  const res = UrlFetchApp.fetch(OGP_DISPATCH_URL, {
+  const res = meteredFetch_(OGP_DISPATCH_URL, {
     method: 'post',
     contentType: 'application/json',
     headers: {
@@ -2320,7 +2396,7 @@ export const verifyGoogleIdToken_ = (idToken) => {
   if (!idToken) throw new Error('missing id token');
   const clientId = scriptProperty_('GOOGLE_OAUTH_CLIENT_ID');
   if (!clientId) throw new Error('missing GOOGLE_OAUTH_CLIENT_ID');
-  const response = UrlFetchApp.fetch(
+  const response = meteredFetch_(
     `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`,
     { muteHttpExceptions: true },
   );
@@ -2602,6 +2678,7 @@ export const doGet = (e) => {
   // handler itself requires a live session before it mints one.
   if (params.action === 'issue_share') return json_(issueShareResponse_(params));
   if (!isAuthorizedRead_(params)) return jsonError_('unauthorized');
+  if (params.action === 'urlfetch_stats') return json_(urlFetchStats_());
   const { id: docId, o: output, lang: langParam } = params;
   if (output === 'rss') return generateRSSResponse_();
   if (output === 'translation-status') return json_(translationStatusResponse_());
@@ -3144,7 +3221,7 @@ export const resolveOgData_ = (urls) => {
       }));
       let responses = [];
       try {
-        responses = UrlFetchApp.fetchAll(requests) || [];
+        responses = meteredFetchAll_(requests) || [];
       } catch (e) {
         // One unreachable URL can make the whole batch throw. Fall back
         // to per-URL fetches for this batch only, still under the budget.
@@ -3152,7 +3229,7 @@ export const resolveOgData_ = (urls) => {
         responses = requests.map((req) => {
           if (Date.now() > deadline) return null;
           try {
-            return UrlFetchApp.fetch(req.url, req);
+            return meteredFetch_(req.url, req);
           } catch (fetchError) {
             log_(`OG fetch failed: ${req.url} (${fetchError.message})`);
             return null;
@@ -3249,7 +3326,7 @@ export const fetchOgDataFromApi_ = (urls) => {
     muteHttpExceptions: true,
     followRedirects: true,
   }));
-  const responses = UrlFetchApp.fetchAll(requests) || [];
+  const responses = meteredFetchAll_(requests) || [];
   const result = {};
   responses.forEach((res) => {
     if (!res || res.getResponseCode() !== 200) {
@@ -3313,7 +3390,7 @@ export const syncOgpCache_ = (cache, force) => {
   }
   let parsed = null;
   try {
-    const res = UrlFetchApp.fetch(cacheUrl, { muteHttpExceptions: true });
+    const res = meteredFetch_(cacheUrl, { muteHttpExceptions: true });
     if (res && res.getResponseCode() === 200) parsed = JSON.parse(res.getContentText());
   } catch (e) {
     log_(`OG ze sync failed: ${e.message}`);
@@ -3342,7 +3419,7 @@ export const syncOgpCache = () => {
 
 /** Queue one URL for fetching on ze. The response carries nothing. */
 export const triggerOgpFetch_ = (url, token, requestBase) => {
-  UrlFetchApp.fetch(`${requestBase}/${encodeURIComponent(url)}`, {
+  meteredFetch_(`${requestBase}/${encodeURIComponent(url)}`, {
     headers: { 'X-Api-Token': token },
     muteHttpExceptions: true,
   });
@@ -3424,13 +3501,13 @@ export const roomOgFromCollect_ = (collect) => {
 
 export const fetchRoomOgMap_ = (baseUrl) => {
   const base = String(baseUrl || '').replace(/\/+$/, '');
-  const collectionsRes = UrlFetchApp.fetch(`${base}/collections.json`, { muteHttpExceptions: true });
+  const collectionsRes = meteredFetch_(`${base}/collections.json`, { muteHttpExceptions: true });
   if (collectionsRes.getResponseCode() !== 200) {
     throw new Error(`collections.json status ${collectionsRes.getResponseCode()}`);
   }
   const collections = (JSON.parse(collectionsRes.getContentText()) || {}).data || [];
   const requests = collections.map((c) => ({ url: `${base}/collects_${c.id}.json`, muteHttpExceptions: true }));
-  const responses = requests.length ? (UrlFetchApp.fetchAll(requests) || []) : [];
+  const responses = requests.length ? (meteredFetchAll_(requests) || []) : [];
   const map = {};
   responses.forEach((res) => {
     if (!res || res.getResponseCode() !== 200) return;
@@ -3521,7 +3598,7 @@ export const linkCardMarkdown_ = (url, og) => {
 export const DOCS_API_BASE_URL = 'https://docs.googleapis.com/v1/documents/';
 
 export const fetchDocsApiDocument_ = (id) => {
-  const res = UrlFetchApp.fetch(`${DOCS_API_BASE_URL}${encodeURIComponent(id)}`, {
+  const res = meteredFetch_(`${DOCS_API_BASE_URL}${encodeURIComponent(id)}`, {
     headers: { Authorization: `Bearer ${ScriptApp.getOAuthToken()}` },
     muteHttpExceptions: true,
   });
@@ -3577,7 +3654,7 @@ export const apiImageToMarkdown_ = (inlineObjectId, docJson, grayout = false) =>
       && docJson.inlineObjects[inlineObjectId].inlineObjectProperties.embeddedObject;
     const contentUri = obj && obj.imageProperties && obj.imageProperties.contentUri;
     if (!contentUri) return '';
-    const res = UrlFetchApp.fetch(contentUri, { muteHttpExceptions: true });
+    const res = meteredFetch_(contentUri, { muteHttpExceptions: true });
     if (res.getResponseCode() !== 200) {
       log_(`Image fetch failed: HTTP ${res.getResponseCode()}`);
       return '';
@@ -3921,7 +3998,7 @@ export const htmlImageToMarkdown_ = (image, grayout = false) => {
       const blob = Utilities.newBlob(Utilities.base64Decode(dataUri[2]), dataUri[1]);
       url = exportImageBlob_(blob);
     } else if (/^https?:\/\//.test(image.src || '')) {
-      const res = UrlFetchApp.fetch(image.src, { muteHttpExceptions: true });
+      const res = meteredFetch_(image.src, { muteHttpExceptions: true });
       if (res.getResponseCode() !== 200) return '';
       url = exportImageBlob_(res.getBlob());
     } else {
@@ -4097,7 +4174,7 @@ export const extractHtmlExportTags_ = (html) => {
 export const convertArticleViaHtmlExport_ = (id, title) => {
   // DriveApp.getAs(MimeType.HTML) is not supported for Google
   // Docs; the Drive API export endpoint is (verified 2026-12-08).
-  const res = UrlFetchApp.fetch(
+  const res = meteredFetch_(
     `https://www.googleapis.com/drive/v3/files/${id}/export?mimeType=text%2Fhtml`,
     {
       headers: { Authorization: `Bearer ${ScriptApp.getOAuthToken()}` },
@@ -4561,3 +4638,5 @@ export const log_ = (msg) => {
   console.log(msg);
   saveLog_(msg);
 };
+
+export { meteredFetch_, meteredFetchAll_, recordUrlFetch_, urlFetchPacificDate_, urlFetchStats_ };
