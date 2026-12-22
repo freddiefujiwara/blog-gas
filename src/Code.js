@@ -38,7 +38,8 @@ const scriptProperty_ = (name) => String(PropertiesService.getScriptProperties()
 // execution (20,000 single-fetch executions would otherwise add
 // roughly 40,000 property operations for metering alone), and a
 // flush that cannot take the script lock drops its counts too.
-// Read the counts back with action=urlfetch_stats.
+// Read the counts back with action=urlfetch_stats (owner
+// authentication, or the dedicated URLFETCH_STATS_TOKEN below).
 const URLFETCH_COUNT_PREFIX_ = 'urlfetch_count_';
 const URLFETCH_COUNT_KEEP_DAYS_ = 14;
 const URLFETCH_FLUSH_THRESHOLD_ = 50;
@@ -2647,6 +2648,19 @@ export const isOwnerAuthorized_ = (params) => {
   return false;
 };
 
+// The UrlFetch counts also have a dedicated stats-only token
+// (URLFETCH_STATS_TOKEN script property, same pattern as
+// statusboard-gas and publish_now's PUBLISH_NOW_TOKEN): a
+// collector holding only that token can read
+// action=urlfetch_stats without a live owner session / ID token,
+// and the token opens nothing else. It fails closed while the
+// property is unset; owner authentication keeps working.
+export const isUrlFetchStatsAuthorized_ = (params) => {
+  const expected = scriptProperty_('URLFETCH_STATS_TOKEN');
+  if (expected && params.token === expected) return true;
+  return isOwnerAuthorized_(params);
+};
+
 export const exchangeSessionResponse_ = (params) => {
   try {
     const email = verifyGoogleIdToken_(params.id_token);
@@ -2824,7 +2838,7 @@ const doGet_ = (e) => {
   // handler itself requires a live session before it mints one.
   if (params.action === 'issue_share') return json_(issueShareResponse_(params));
   if (params.action === 'urlfetch_stats') {
-    if (!isOwnerAuthorized_(params)) return jsonError_('unauthorized');
+    if (!isUrlFetchStatsAuthorized_(params)) return jsonError_('unauthorized');
     return json_(urlFetchStats_());
   }
   if (!isAuthorizedRead_(params)) return jsonError_('unauthorized');
