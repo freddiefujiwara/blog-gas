@@ -250,4 +250,28 @@ describe('UrlFetch consumption meter', () => {
     });
     expect(JSON.parse(got.text)).toEqual({ ok: true, counts: { '2026-01-01': 7 } });
   });
+
+  it('serves urlfetch_stats behind the dedicated URLFETCH_STATS_TOKEN only', () => {
+    props['urlfetch_count_2026-01-01'] = '7';
+    props.URLFETCH_STATS_TOKEN = 'dummy-stats-token';
+    const got = Code.doGet({
+      parameter: { action: 'urlfetch_stats', token: 'dummy-stats-token' },
+    });
+    expect(JSON.parse(got.text)).toEqual({ ok: true, counts: { '2026-01-01': 7 } });
+    const wrong = Code.doGet({
+      parameter: { action: 'urlfetch_stats', token: 'wrong-stats-token' },
+    });
+    expect(JSON.parse(wrong.text)).toEqual({ error: 'unauthorized' });
+    // The stats token opens nothing else: with the read gate on,
+    // an ordinary read carrying it is still unauthorized.
+    props.AVAILABLE_GMAILS = 'owner@example.com';
+    const other = Code.doGet({ parameter: { token: 'dummy-stats-token' } });
+    expect(JSON.parse(other.text)).toEqual({ error: 'unauthorized' });
+    // While the property is unset the token path fails closed.
+    delete props.URLFETCH_STATS_TOKEN;
+    const unset = Code.doGet({
+      parameter: { action: 'urlfetch_stats', token: 'dummy-stats-token' },
+    });
+    expect(JSON.parse(unset.text)).toEqual({ error: 'unauthorized' });
+  });
 });

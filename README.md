@@ -204,6 +204,18 @@ so when the code changes, publish a new release with the new
 
 Note: You may need to add the "Google Drive API" to your Google Apps Script project for the folder listing to work.
 
+## UrlFetch consumption counts
+
+`GET ?action=urlfetch_stats&token=<URLFETCH_STATS_TOKEN>` returns
+the daily UrlFetch consumption counts as JSON. It is gated by the
+dedicated stats-only `URLFETCH_STATS_TOKEN` script property
+(fails closed while unset, like `PUBLISH_NOW_TOKEN`), so a
+collector needs no live owner session; owner authentication
+(session / ID token) also works, share tokens do not, and the
+stats token opens nothing else. Set the property on each project
+(staging and production); its value is never written to this
+repository.
+
 ## Staging-only single-article sharing
 
 Set `ARTICLE_SHARE_ENABLED=1` only in the staging Apps Script project's
