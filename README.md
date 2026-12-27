@@ -204,6 +204,24 @@ so when the code changes, publish a new release with the new
 
 Note: You may need to add the "Google Drive API" to your Google Apps Script project for the folder listing to work.
 
+## Google sign-in verification
+
+Where the sign-in gate is enabled (`AVAILABLE_GMAILS` set, the
+staging project), Google ID tokens are verified locally: the
+RS256 signature is checked against Google's published keys, plus
+issuer, audience (`GOOGLE_OAUTH_CLIENT_ID`), expiry, verified
+email, and the `AVAILABLE_GMAILS` allowlist. No tokeninfo call is
+made, so a normal sign-in spends no UrlFetch quota and keeps
+working while that quota is exhausted. The keys come from the
+`GOOGLE_JWKS_JSON` script property (about 1 KB), then from a
+snapshot embedded in the code; only a token with an unknown `kid`
+(key rotation) makes the server fetch
+`https://www.googleapis.com/oauth2/v3/certs` once (through the
+metered fetch wrapper) and cache the result in that property, and
+if the fetch fails the sign-in is refused. Seeding
+`GOOGLE_JWKS_JSON` is optional. The `script.external_request`
+scope is still needed for that refresh and the other fetches.
+
 ## UrlFetch consumption counts
 
 `GET ?action=urlfetch_stats&token=<URLFETCH_STATS_TOKEN>` returns
